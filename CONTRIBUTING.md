@@ -11,6 +11,8 @@ python3 rrelay.py doctor --host
 python3 -m unittest -v test_rrelay
 ```
 
+On Linux with Bash and GNU coreutils, run `python3 -m unittest -v test_bazel_runner` to check the Bazel test runner without building the compiler. Small harnesses record the IDs they execute. The tests cover lists with and without a final newline, including a failing last test. See [the upstream report](https://github.com/anthropics/rattle/pull/299).
+
 To install the command in an isolated environment on Linux or macOS, run
 
 ```sh

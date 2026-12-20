@@ -17,6 +17,8 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python -m unittest -v test_rrelay
+      - name: Check Linux test-list coverage and failure handling
+        run: python -m unittest -v test_bazel_runner
       - run: python -m pip install .
       - run: rrelay --version
       - name: Check installed command on an incomplete checkout
@@ -93,7 +95,7 @@ jobs:
       - name: Check exported sources and Docker storage without starting the compiler
         timeout-minutes: 8
         run: |
-          if [ -f .gitattributes ]; then
-            git -c core.autocrlf=true ls-files --eol -- '*.sh' | head -5 || true
-            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true python3 rrelay.py build --docker --check-only
-          fi
+          set -o pipefail
+          test -f .gitattributes
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.autocrlf GIT_CONFIG_VALUE_0=true python3 rrelay.py build --docker --check-only | tee preflight.log
+          grep -Eq '^Source preflight passed for [1-9][0-9]* Git entries and [1-9][0-9]* shell scripts[.]$' preflight.log
