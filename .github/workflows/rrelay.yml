@@ -1,0 +1,33 @@
+name: Rattle Relay CLI
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  doctor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      matrix:
+        python: ['3.10', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m unittest -v test_rrelay
+      - run: python -m pip install .
+      - run: rrelay --version
+      - name: Check installed command on an incomplete checkout
+        run: |
+          status=0
+          rrelay doctor --root "$RUNNER_TEMP" --json > report.json || status=$?
+          test "$status" = 1
+          python - <<'PY'
+          import json
+          with open('report.json') as stream:
+              report = json.load(stream)
+          assert report['verification'] == 'not_run'
+          assert any(c['name'] == 'checkout' and c['status'] == 'fail' for c in report['checks'])
+          PY
