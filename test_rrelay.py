@@ -196,6 +196,8 @@ class DoctorTests(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(rrelay.build(self.root, 2, 18), 1)
         cmd = out.call_args_list[3].args
+        self.assertIn(f"RESERVE_BYTES={5*rrelay.GIB}", cmd)
+        self.assertIn(f"BOOTSTRAP_MONITOR={rrelay.BOOTSTRAP_RUNNER}", cmd)
         self.assertIn("18g", cmd)
         self.assertIn("JOBS=2", cmd)
         self.assertEqual(cmd[cmd.index("--cpus")+1], "2")
@@ -238,8 +240,82 @@ class DoctorTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()):
             self.assertEqual(rrelay.build(self.root, 1, None, True), 0)
         self.assertIn("CHECK_ONLY=1", out.call_args.args)
+        self.assertFalse(any(arg.startswith("BOOTSTRAP_MONITOR=") for arg in out.call_args.args))
         self.assertIn("--rm", out.call_args.args)
         self.assertIn("--network=none", out.call_args.args)
+
+
+@unittest.skipIf(os.name == "nt", "The build monitor runs in a Linux container")
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+
+    def run_monitor(self, script, setup=""):
+        command = [sys.executable, "-I", "-c", rrelay.BOOTSTRAP_MONITOR + "\n" + setup +
+                   "\nraise SystemExit(monitor(command, reserve, interval=0.05))"]
+        command.extend(["1", sys.executable, "-c", script])
+        return subprocess.run(command, cwd=self.cwd, capture_output=True, text=True, timeout=10)
+
+    def test_exit_code_and_missing_metrics(self):
+        result = self.run_monitor("print('Stage 0'); raise SystemExit(17)",
+                                  "cgroup = Path('missing')")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn("Stage 0", result.stdout)
+        samples = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertGreaterEqual(len(samples), 2)
+        self.assertIsNone(samples[-1]["memory_peak_bytes"])
+        self.assertIsNone(samples[-1]["cpu_usage_usec"])
+        self.assertIsNone(samples[-1]["oom_kill"])
+        self.assertGreater(samples[-1]["free_bytes"], 0)
+
+    def test_no_start_when_storage_unavailable(self):
+        for probe in ["raise OSError('probe failed')", "return reserve - 1, 100", "return reserve, 0"]:
+            with self.subTest(probe=probe):
+                result = self.run_monitor("open('started', 'w').close()", "def storage(): " + probe)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("storage", result.stderr)
+                self.assertFalse((self.cwd / "started").exists())
+
+    def test_storage_drops_during_build(self):
+        result = self.run_monitor(
+            "import time; open('started', 'w').close(); time.sleep(5); open('finished', 'w').close()",
+            "def storage(): return (reserve - int(Path('started').exists()), 100)")
+        self.assertTrue((self.cwd / "started").exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("storage", result.stderr)
+        self.assertFalse((self.cwd / "finished").exists())
+
+    def test_final_sample_and_cgroup_counters(self):
+        for name, value in [("memory.current", "0"), ("memory.peak", "123"),
+                            ("memory.swap.current", "4"), ("cpu.stat", "usage_usec 999\n"),
+                            ("memory.events", "oom 0\noom_kill 0\n")]:
+            (self.cwd / name).write_text(value)
+        result = self.run_monitor("pass", "cgroup = Path('.')")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        last = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual([last[key] for key in ("memory_bytes", "memory_peak_bytes",
+                          "swap_bytes", "cpu_usage_usec", "oom_kill")], [0, 123, 4, 999, 0])
+
+    def test_success_requires_executable_compiler(self):
+        cmd = [sys.executable, "-I", "-c", rrelay.BOOTSTRAP_RUNNER, "1",
+               sys.executable, "-c", "pass"]
+        binary = self.cwd / "build/rattle"
+        binary.parent.mkdir()
+        binary.touch(mode=0o600)
+        result = subprocess.run(cmd, cwd=self.cwd, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no executable compiler", result.stderr)
+        binary.chmod(0o700)
+        result = subprocess.run(cmd, cwd=self.cwd, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_oom_kill_cannot_report_success(self):
+        result = self.run_monitor("open('memory.events','w').write('oom_kill 1')",
+                                  "cgroup = Path('.')")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OOM", result.stderr)
 
 
 @unittest.skipIf(os.name == "nt", "Linux container integration requires POSIX tar and Bash")

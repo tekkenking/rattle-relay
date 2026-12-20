@@ -418,6 +418,94 @@ def show(label, report):
               "" if c["required"] else "(informational)")
 
 
+# Run inside the isolated container so monitoring survives a detached Docker client.
+# The command and its children have their own process group. No Docker socket is mounted.
+BOOTSTRAP_MONITOR = r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+cgroup = Path("/sys/fs/cgroup")
+reserve = int(sys.argv[1])
+command = sys.argv[2:]
+
+def counter(name, key=None):
+    try:
+        text = (cgroup / name).read_text()
+        if key:
+            text = dict(line.split() for line in text.splitlines())[key]
+        return int(text)
+    except (OSError, KeyError, ValueError):
+        return None
+
+def storage():
+    fs = os.statvfs(".")
+    return fs.f_bavail * fs.f_frsize, fs.f_favail if fs.f_files else None
+
+def monitor(command, reserve, interval=5):
+    start = time.monotonic()
+    next_report = start
+    child = None
+    try:
+        while True:
+            now = time.monotonic()
+            try:
+                free, inodes = storage()
+            except OSError as error:
+                sys.exit(f"Bootstrap storage unknown: {error}")
+            killed = counter("memory.events", "oom_kill")
+            low = free < reserve or (inodes is not None and inodes < 1)
+            done = child is not None and child.poll() is not None
+            if now >= next_report or low or killed or done:
+                print(json.dumps(dict(
+                    event="bootstrap_resources", elapsed_s=round(now - start, 2),
+                    free_bytes=free, free_inodes=inodes,
+                    memory_bytes=counter("memory.current"),
+                    memory_peak_bytes=counter("memory.peak"),
+                    swap_bytes=counter("memory.swap.current"),
+                    cpu_usage_usec=counter("cpu.stat", "usage_usec"), oom_kill=killed,
+                )), file=sys.stderr, flush=True)
+                next_report = now + 60
+            if low:
+                sys.exit(f"Insufficient bootstrap storage: reserve {reserve} bytes and one free inode.")
+            if killed:
+                sys.exit("Bootstrap cgroup recorded an OOM kill.")
+            if done:
+                return child.returncode if child.returncode >= 0 else 128 - child.returncode
+            if child is None:
+                child = subprocess.Popen(command, start_new_session=True)
+            try:
+                child.wait(timeout=interval)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if child is not None and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+            except ProcessLookupError:
+                pass
+
+def stop(signum, frame):
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+"""
+
+
+BOOTSTRAP_RUNNER = BOOTSTRAP_MONITOR + """
+result = monitor(command, reserve)
+if result:
+    sys.exit(result)
+if not Path("build/rattle").is_file() or not os.access("build/rattle", os.X_OK):
+    sys.exit("Bootstrap produced no executable compiler.")
+"""
+
+
 BUILD_SCRIPT = """
 set -euo pipefail
 mkdir work
@@ -428,10 +516,8 @@ grep -qw avx2 /proc/cpuinfo || { echo 'AVX2 unavailable in guest' >&2; exit 1; }
 export CARGO_BUILD_JOBS=$JOBS
 cores=$(python3 -c 'import os
 print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(os.environ["JOBS"])])))')
-trap 'if test -r /sys/fs/cgroup/memory.peak; then echo "Peak bytes: $(cat /sys/fs/cgroup/memory.peak)"; fi' EXIT
 cd rattle
-taskset -c "$cores" bash bootstrap.sh
-test -x build/rattle
+exec python3 -I -c "$BOOTSTRAP_MONITOR" "$RESERVE_BYTES" taskset -c "$cores" bash bootstrap.sh
 """
 
 
@@ -477,11 +563,13 @@ def build(root, jobs, memory, check_only=False):
                 "-e", f"CHECK_ONLY={int(check_only)}"])
     if check_only:
         cmd.extend(["--rm", "--network=none"])
+    else:
+        cmd.extend(["-e", f"BOOTSTRAP_MONITOR={BOOTSTRAP_RUNNER}", "-e", f"RESERVE_BYTES={RESERVE_GIB * GIB}"])
     cid = output(*cmd, image, "bash", "-c", BUILD_SCRIPT, timeout=30)
     if not cid or not re.fullmatch("[0-9a-f]{64}", cid):
         print("Docker could not create the build. Check engine resources.", file=sys.stderr)
         return 1
-    print(f"Building {rev} in {cid} with {jobs} jobs. No host files are written.", flush=True)
+    print(f"Building {rev} in {cid} with {jobs} jobs. Image: {image}. No host files are written.", flush=True)
     started = time.monotonic()
     rc = stream_source(root, rev, manifest, cid)
     if check_only:
