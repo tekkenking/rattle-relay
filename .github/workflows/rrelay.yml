@@ -90,3 +90,33 @@ jobs:
           for name in ('checkout', 'host', 'gcc', 'bash', 'rustup', 'cargo', 'rustc', 'bazel'):
               assert checks[name] == 'pass', name
           PY
+      - name: Check limited bootstrap reaches Rust compilation (no proof or full build)
+        if: github.event_name == 'push' && github.repository == 'tekkenking/rattle-relay'
+        timeout-minutes: 4
+        run: |
+          set -eu
+          log="$RUNNER_TEMP/bootstrap-start.log"
+          python3 rrelay.py build --docker --jobs 1 --memory-gib 8 > "$log" 2>&1 &
+          pid=$!
+          cid=''
+          cleanup() {
+            if [[ "$cid" =~ ^[0-9a-f]{64}$ ]]; then
+              docker rm -f "$cid" >/dev/null || true
+            fi
+            wait "$pid" || true
+            tail -40 "$log"
+          }
+          trap cleanup EXIT
+          for i in $(seq 1 75); do
+            cid=$(awk '/^Building [0-9a-f]+ in [0-9a-f]+ with / {print $4; exit}' "$log")
+            kill -0 "$pid" || exit 1
+            if grep -q '^Stage 0' "$log" && grep -q 'Compiling ' "$log"; then
+              test -n "$cid"
+              docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.NanoCpus}}' "$cid" | grep -x '8589934592 1000000000'
+              docker stats --no-stream "$cid"
+              echo 'Stage 0 started. Ending this smoke test before bootstrap completes.'
+              exit 0
+            fi
+            sleep 2
+          done
+          exit 1
