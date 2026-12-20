@@ -6,13 +6,27 @@ Rattle Relay is an independent, experimental fork of [Anthropic’s Rattle](http
 
 Imagine a payout request times out. The provider may already have paid the recipient. Can a retry pay them twice? That’s the kind of question we want developers to be able to express and check. This example is a proposed demonstration. A Rattle proof is still pending.
 
+## Try the environment checker
+
+With Python 3.10 or newer, run these commands in a terminal. You can try the checker without building the compiler.
+
+```sh
+git clone https://github.com/tekkenking/rattle-relay.git
+cd rattle-relay
+python3 rrelay.py doctor
+```
+
+[Install the CLI](CONTRIBUTING.md#try-your-first-check) to run `rrelay doctor --json` or `rrelay doctor --suite`. A failed or unknown check returns exit code 1. The command checks your environment only. It does not install the compiler or verify a program.
+
 ## What we’re working on
 
 We’re starting with a clean x86-64 Linux build and a pair of small examples. One should pass. The other should fail for a specific broken promise. We want both results to be easy to reproduce and understand.
 
 ## Help us test it
 
-Try the [build instructions](rattle/README.md) in an isolated environment. A small pull request against [Rattle Relay](https://github.com/tekkenking/rattle-relay/pulls) with a reproducible build issue, a clearer diagnostic or a tiny example is welcome. Include the revision, environment, exact command and expected and observed results. Remove credentials and private data from logs.
+This fork welcomes contributions. The maintenance notice below applies to upstream. Start with the [contribution guide](CONTRIBUTING.md), [community roadmap](ROADMAP.md) or [good first issues](https://github.com/tekkenking/rattle-relay/issues?q=is%3Aissue%20is%3Aopen%20label%3A%22good%20first%20issue%22).
+
+[Report a problem](https://github.com/tekkenking/rattle-relay/issues/new/choose) or [discuss an idea](https://github.com/tekkenking/rattle-relay/discussions). Read the [security policy](SECURITY.md) before sharing sensitive findings. For compiler work, follow the [build guide](rattle/README.md).
 
 Rattle is unaudited research software. Read the [threat model](rattle/docs/THREAT_MODEL.md) before experimenting. Avoid production use and untrusted inputs.
 
