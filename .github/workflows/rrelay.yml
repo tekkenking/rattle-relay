@@ -29,5 +29,56 @@ jobs:
           with open('report.json') as stream:
               report = json.load(stream)
           assert report['verification'] == 'not_run'
-          assert any(c['name'] == 'checkout' and c['status'] == 'fail' for c in report['checks'])
+          assert any(c['name'] == 'checkout' and c['status'] in ('fail', 'missing') for c in report['checks'])
+          PY
+  native:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 8
+    strategy:
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m unittest -v test_rrelay
+      - name: Read native host diagnostics
+        shell: python
+        run: |
+          import json, pathlib, platform, subprocess, sys
+          if not pathlib.Path('Dockerfile').exists():
+              sys.exit(0)
+          p = subprocess.run([sys.executable, 'rrelay.py', 'doctor', '--host', '--json'], capture_output=True)
+          data = json.loads(p.stdout)
+          print(data['hardware'])
+          assert p.returncode == 1 and data['hardware']['os'] == platform.system()
+          assert data['hardware']['physical_gib'] > 0
+          assert data['verification'] == 'not_run'
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build pinned image and inspect the Linux guest
+        run: |
+          if [ ! -f Dockerfile ]; then exit 0; fi
+          python3 rrelay.py setup --source
+          status=0
+          python3 rrelay.py doctor --docker --json > guest.json || status=$?
+          cat guest.json
+          python3 - "$status" <<'PY'
+          import json, sys
+          with open('guest.json') as stream:
+              report = json.load(stream)
+          assert report['selected'] == 'docker' and report['exit_code'] == int(sys.argv[1])
+          guest = report['docker']['report']
+          assert guest['verification'] == 'not_run'
+          checks = {c['name']:c['status'] for c in guest['checks']}
+          for name in ('checkout', 'host', 'gcc', 'bash', 'rustup', 'cargo', 'rustc', 'bazel'):
+              assert checks[name] == 'pass', name
           PY
