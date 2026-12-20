@@ -1,52 +1,20 @@
 # Rattle Relay
 
-**From AI-generated code to machine-checked correctness.**
+**What did that green check actually prove?**
 
-Rattle Relay is an independent, open-source fork of [Anthropic's Rattle](https://github.com/anthropics/rattle). Its mission is to make formal verification more accessible, reliable and practical for developers and AI coding agents, with an initial focus on business-critical software.
+Rattle Relay is an independent, experimental fork of [Anthropic’s Rattle](https://github.com/anthropics/rattle). We want developers reviewing AI-generated code to see which requirement was checked, which source files it covered and what the result still assumes.
 
-Rattle Relay aims to bridge the gap between generating software and establishing evidence that it satisfies explicitly stated requirements. The long-term goal is a general-purpose verification ecosystem, not a fintech-only language.
+Imagine a payout request times out. The provider may already have paid the recipient. Can a retry pay them twice? That’s the kind of question we want developers to be able to express and check. This example is a proposed demonstration. A Rattle proof is still pending.
 
-> [!WARNING]
-> **Early research and development.** This fork currently inherits the upstream research preview. The compiler and proof infrastructure are not security audited and have known limitations. Do not use them for production deployments or to verify untrusted or malicious code. Roadmap items below are planned, not implemented or certified capabilities.
+## What we’re working on
 
-## Project goals
+We’re starting with a clean x86-64 Linux build and a pair of small examples. One should pass. The other should fail for a specific broken promise. We want both results to be easy to reproduce and understand.
 
-- **Correctness first:** preserve and strengthen the formal guarantees of the upstream language; never silently weaken a proof obligation for convenience.
-- **Developer experience:** make installation, builds, contracts, diagnostics and proof failures easier to understand.
-- **AI-native verification:** support human-approved specifications and provider-neutral coding agents that generate implementations and propose proofs.
-- **Real-world applications:** develop reusable, explicitly specified libraries and examples for high-assurance workflows, beginning with financial and transactional systems.
-- **Open development:** publish reproducible evidence, documented assumptions, limitations and implementation progress.
+## Help us test it
 
-## Proposed roadmap
+Try the [build instructions](rattle/README.md) in an isolated environment. A small pull request against [Rattle Relay](https://github.com/tekkenking/rattle-relay/pulls) with a reproducible build issue, a clearer diagnostic or a tiny example is welcome. Include the revision, environment, exact command and expected and observed results. Remove credentials and private data from logs.
 
-| Phase | Focus | Planned deliverables |
-| --- | --- | --- |
-| 1 — Foundation | Establish a trustworthy baseline | Reproducible Linux builds, upstream test and proof baselines, CI, known-issue inventory, regression tests and contribution guidelines. |
-| 2 — Developer tooling | Reduce adoption friction | Installation tooling, project templates, clearer diagnostics, editor integration and machine-readable verification reports. |
-| 3 — AI verification workflow | Connect agents to formal methods | Provider-neutral CLI/API, specification and contract review, proof suggestions, bounded retry loops, independent checking and explicit reporting of assumptions. |
-| 4 — High-assurance libraries | Demonstrate practical value | Integer money arithmetic, ledger invariants, transaction state machines, idempotency and token-value conservation examples, with documented models and proofs. |
-| 5 — Interoperability and research | Extend cautiously | Rust integration, interfaces for Go, PHP and other ecosystems, additional platforms, resource bounds, distributed-system models and independent security review. |
-
-All milestones are initially planned. Platform expansion and cross-language interfaces will distinguish between successful execution and formally verified guarantees. Distributed systems require explicit models of concurrency, failures, storage and external services; local proofs alone do not establish end-to-end safety.
-
-## Proposed AI-assisted workflow
-
-1. A developer defines and approves the specification and its assumptions.
-2. A coding agent proposes an implementation and proof obligations.
-3. A separate reviewer challenges the specification and implementation.
-4. The proof checker independently validates the proposed proofs.
-5. Tests, clean builds and regression checks provide complementary evidence.
-6. The resulting report records exactly what was checked, which assumptions were used and what remains unverified.
-
-AI-generated changes are not automatically trusted. Passing tests, agreement between agents and even an accepted proof are not substitutes for reviewing the trusted base and the intended specification. Changes to the proof checker, compiler semantics or trusted dependencies should receive heightened review.
-
-## Getting started
-
-Clone the fork and follow the [upstream build instructions](rattle/README.md) on a supported x86-64 Linux environment. The initial bootstrap may take several hours. Start with the [Rattle guide](rattle/docs/GUIDE.md), the [AnTT primer](antt/docs/primer.md), the [agent skills](skills/) and the [threat model](rattle/docs/THREAT_MODEL.md).
-
-## Contributing
-
-Contributions and technical discussion are welcome. Begin with a small, reproducible change. Explain the problem, proposed solution, affected assumptions, tests and proof results. Disclose AI assistance and clearly identify any checks that were not run. Do not submit generated patches as verified work unless the relevant verification has actually completed.
+Rattle is unaudited research software. Read the [threat model](rattle/docs/THREAT_MODEL.md) before experimenting. Avoid production use and untrusted inputs.
 
 ## Provenance and licence
 
