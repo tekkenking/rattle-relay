@@ -8,15 +8,17 @@ Imagine a payout request times out. The provider may already have paid the recip
 
 ## Try the environment checker
 
-With Python 3.10 or newer, run these commands in a terminal. You can try the checker without building the compiler.
+Use Python 3.10 or newer on Linux or macOS. On Windows, clone inside the WSL2 Linux filesystem (for example, under `~/src`). The upstream tree includes `con.rs`, a reserved filename on Windows. You can try the checker without building the compiler.
 
 ```sh
 git clone https://github.com/tekkenking/rattle-relay.git
 cd rattle-relay
-python3 rrelay.py doctor
+python3 rrelay.py doctor --host
 ```
 
-[Install the CLI](CONTRIBUTING.md#try-your-first-check) to run `rrelay doctor --json` or `rrelay doctor --suite`. A failed or unknown check returns exit code 1. The command checks your environment only. It does not install the compiler or verify a program.
+[Install the CLI](CONTRIBUTING.md#try-your-first-check) to run `rrelay doctor --json` or `rrelay doctor --suite`. Exit 1 means a blocker, 2 means an invalid argument and 3 means inconclusive evidence or a resource warning. Diagnostics do not verify a program.
+
+For a local Linux engine, see the [Docker setup and resource guide](DOCKER.md). `rrelay setup --source` builds the development image. `rrelay doctor --docker` checks it separately. Plain `rrelay doctor` can probe that local image when host checks fall short. Use `--host` to skip Docker. The limited bootstrap runner is experimental.
 
 ## What we’re working on
 
