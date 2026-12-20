@@ -26,6 +26,7 @@ class DoctorTests(unittest.TestCase):
                               ("shutil.which", "/bin/tool"),
                               ("read", "flags : avx2\nMemTotal: 33554432 kB")]:
             self.mock(target, value)
+        self.mock("checkout_eol", None)
         self.disk = self.mock("shutil.disk_usage", None)
         self.disk.return_value = unittest.mock.Mock(free=20 * rrelay.GIB)
 
@@ -142,13 +143,19 @@ class DoctorTests(unittest.TestCase):
                 return "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" + next(samples)
             return None
         self.mock("output", None).side_effect = output
-        with patch("rrelay.time.sleep") as sleep:
+        with patch("rrelay.time") as clock:
+            clock.monotonic.side_effect = [10.0, 13.125]
             code, report = self.auto("--host", "--sample-seconds", "3")
-        sleep.assert_called_once_with(3)
+        clock.sleep.assert_called_once_with(3)
+        self.assertEqual(report["hardware"]["swap_sample_seconds"], 3.125)
         self.assertEqual(code, 1)
         self.assertEqual(report["hardware"]["swap_in_bytes"], 32768)
         self.assertEqual(report["hardware"]["swap_out_bytes"], 81920)
         self.assertEqual(report["verification"], "not_run")
+
+    def mock_paging_clock(self):
+        # Leave the shared time module intact for subprocess timeout handling.
+        self.mock("time", None).monotonic.return_value = 0.0
 
     def test_linux_paging_report_is_host_only(self):
         guest = rrelay.diagnose(self.root)
@@ -156,7 +163,8 @@ class DoctorTests(unittest.TestCase):
         samples = iter(["pswpin 5\npswpout 10", "pswpin 5\npswpout 12"])
         self.mock("read", "").side_effect = lambda path: (next(samples) if path == "/proc/vmstat"
             else "flags : avx2\nMemTotal: 33554432 kB")
-        with patch("rrelay.time.sleep"), patch("rrelay.os.sysconf", return_value=4096, create=True):
+        self.mock_paging_clock()
+        with patch("rrelay.os.sysconf", return_value=4096, create=True):
             code, report = self.auto("--docker", "--sample-seconds", "1")
         self.assertEqual(code, 0)
         self.assertNotIn("swap_out_bytes", report["hardware"])
@@ -164,8 +172,9 @@ class DoctorTests(unittest.TestCase):
         self.assertEqual(report["host"]["hardware"]["swap_out_bytes"], 8192)
 
     def test_unavailable_or_reset_paging_counters(self):
+        self.mock_paging_clock()
         for end in (None, (1, 1), (5, 2)):
-            with self.subTest(end=end), patch("rrelay.time.sleep"), patch(
+            with self.subTest(end=end), patch(
                     "rrelay.paging_counters", side_effect=[(2, 3), end]):
                 code, report = self.auto("--host", "--sample-seconds", "1")
                 self.assertEqual(code, 0)
@@ -173,8 +182,9 @@ class DoctorTests(unittest.TestCase):
                 self.assertIsNone(report["hardware"]["swap_in_bytes"])
 
     def test_paging_status_does_not_change_environment_verdict(self):
+        self.mock_paging_clock()
         for after, status in [((1, 0), "pass"), ((1, 1), "warning"), (None, "unknown")]:
-            with self.subTest(after=after), patch("rrelay.time.sleep"), patch(
+            with self.subTest(after=after), patch(
                     "rrelay.paging_counters", side_effect=[(0, 0), after]):
                 code, checks = self.run_json("--sample-seconds", "1")
                 self.assertEqual((code, checks["swap_activity"]), (0, status))
@@ -185,10 +195,10 @@ class DoctorTests(unittest.TestCase):
                 rrelay.main(["doctor", "--host", "--sample-seconds", value])
             self.assertEqual(ex.exception.code, 2)
 
-    def test_default_doctor_does_not_wait(self):
-        with patch("rrelay.time.sleep") as sleep:
+    def test_default_doctor_skips_paging_sample(self):
+        with patch("rrelay.sample_paging") as sample:
             _, report = self.auto("--host")
-        sleep.assert_not_called()
+        sample.assert_not_called()
         self.assertNotIn("swap_out_bytes", report["hardware"])
 
     def guest_tools(self, **overrides):
@@ -312,7 +322,6 @@ class DoctorTests(unittest.TestCase):
     def test_bad_probe(self):
         self.mock("engine", {"status": "pass"})
         self.mock("output", "sha256:example")
-        self.mock("checkout_eol", None)
         self.mock("subprocess.run", unittest.mock.Mock(returncode=0, stdout="{}"))
         self.assertEqual(self.auto("--docker")[0], 3)
 
@@ -323,7 +332,6 @@ class DoctorTests(unittest.TestCase):
     def test_build_limits_and_oom(self):
         out = self.mock("output", None)
         out.side_effect = ["123", "", "image", "a"*64, "exited|137|true"]
-        self.mock("checkout_eol", None)
         self.mock("storage_preflight", 0)
         self.mock("subprocess.check_output", b"manifest")
         with patch("rrelay.stream_source", return_value=137):
@@ -369,7 +377,6 @@ class DoctorTests(unittest.TestCase):
         out = self.mock("output", None)
         out.side_effect = ["rev", "", "image", f"[{35*rrelay.GIB}, 900000]", "c"*64]
         self.mock("subprocess.check_output", b"manifest")
-        self.mock("checkout_eol", None)
         self.mock("stream_source", 0)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(rrelay.build(self.root, 1, None, True), 0)
