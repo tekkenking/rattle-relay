@@ -29,18 +29,29 @@ jobs:
           with open('report.json') as stream:
               report = json.load(stream)
           assert report['verification'] == 'not_run'
-          assert any(c['name'] == 'checkout' and c['status'] in ('fail', 'missing') for c in report['checks'])
+          assert any(c['name'] == 'checkout' and c['status'] == 'missing' for c in report['checks'])
           PY
   native:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 8
     strategy:
+      fail-fast: false
       matrix:
         os: [macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+        if: runner.os != 'Windows'
         with:
           persist-credentials: false
+      - name: Extract CLI files without checking out upstream Windows reserved paths
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          git init -q
+          git fetch --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$GITHUB_SHA"
+          for f in rrelay.py test_rrelay.py pyproject.toml; do
+            git show "$GITHUB_SHA:$f" > "$f"
+          done
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -48,9 +59,7 @@ jobs:
       - name: Read native host diagnostics
         shell: python
         run: |
-          import json, pathlib, platform, subprocess, sys
-          if not pathlib.Path('Dockerfile').exists():
-              sys.exit(0)
+          import json, platform, subprocess, sys
           p = subprocess.run([sys.executable, 'rrelay.py', 'doctor', '--host', '--json'], capture_output=True)
           data = json.loads(p.stdout)
           print(data['hardware'])
@@ -66,7 +75,6 @@ jobs:
           persist-credentials: false
       - name: Build pinned image and inspect the Linux guest
         run: |
-          if [ ! -f Dockerfile ]; then exit 0; fi
           python3 rrelay.py setup --source
           status=0
           python3 rrelay.py doctor --docker --json > guest.json || status=$?
