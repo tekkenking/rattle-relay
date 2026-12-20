@@ -304,9 +304,54 @@ def stream_source(root, rev, manifest, cid):
         return rc or client.wait()
 
 
+def rust_channel(root):
+    # The pinned Docker image includes Python 3.12. Host-only doctor still supports 3.10.
+    try:
+        import tomllib
+        config = tomllib.loads(read(root / "antt/rust-toolchain.toml"))
+        channel = config["toolchain"]["channel"]
+    except (ImportError, ValueError, TypeError, KeyError):
+        return None
+    return channel if isinstance(channel, str) and re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel) else None
+
+
+def guest_toolchain(root, check):
+    """Probe the local image offline, from its own working directory."""
+    info = {}
+    hint = "Check the checkout pin and rebuild the development image with rrelay setup --source."
+
+    def version(name, command, pattern, minimum=None):
+        raw = output(*command, timeout=3)
+        match = re.match(pattern, raw or "")
+        info[name] = match[1] if match else None
+        ok = None
+        if match:
+            ok = minimum is None or tuple(map(int, match[1].split(".")[:2])) >= minimum
+        check(name + "_version", ok, hint, "unsupported")
+
+    version("bash", ["bash", "--version"], r"GNU bash, version (\d+\.\d+(?:\.\d+)?)", (4, 4))
+    version("coreutils", ["realpath", "--version"], r"realpath \(GNU coreutils\) (\d+\.\d+)", (8, 31))
+    version("gcc", ["gcc", "-dumpfullversion"], r"(\d+\.\d+(?:\.\d+)?)$")
+    for tool in ("rustc", "cargo"):
+        version(tool, [tool, "--version"], tool + r" (\d+\.\d+\.\d+[^\s]*)")
+
+    pin = rust_channel(root)
+    active = output("rustup", "show", "active-toolchain", timeout=3)
+    selected = active.split()[0] if active else None
+    info.update(rust_channel=pin, active_toolchain=selected)
+    expected = f"{pin}-x86_64-unknown-linux-gnu"
+    check("rust_channel", selected == expected if pin and selected else None, hint, "unsupported")
+    targets = output("rustup", "target", "list", "--installed", timeout=3)
+    info["rust_targets"] = targets.splitlines() if targets else None
+    check("musl_target", "x86_64-unknown-linux-musl" in targets.splitlines() if targets else None,
+          hint, "unsupported")
+    return info
+
+
 def diagnose(root, suite=False, sample_seconds=None):
     sample = sample_paging(sample_seconds) if sample_seconds else None
-    data = hardware(Path.cwd() if os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src") else root)
+    guest = os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src")
+    data = hardware(Path.cwd() if guest else root)
     checks = []
 
     def check(name, ok, hint, failure="missing", required=True):
@@ -324,12 +369,12 @@ def diagnose(root, suite=False, sample_seconds=None):
                        ("bash", "Install Bash 4.4 or later."), ("rustup", "Install rustup."),
                        ("cargo", "Install Cargo with rustup."), ("rustc", "Install the pinned Rust toolchain.")]:
         check(tool, bool(shutil.which(tool)), hint)
+    toolchain = guest_toolchain(root, check) if guest else None
     ram = data.get("memory_gib")
     check("memory", None if ram is None else ram >= 32,
           "Below or unable to confirm the 32 GiB recommendation. Measure a limited build first.",
           "warning" if ram is not None and ram >= 16 and not suite else "insufficient")
     disk = data["disk_gib"]
-    guest = os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src")
     data["disk_scope"] = "docker" if guest else "checkout"
     minimum_disk = 100 if suite else BUILD_GIB if guest else SOURCE_GIB
     check("disk", None if disk is None else disk >= minimum_disk,
@@ -364,7 +409,7 @@ def diagnose(root, suite=False, sample_seconds=None):
     check("antt", checker, "Build AnTT or run the bootstrap. Presence does not validate proofs.",
           required=suite)
     ready = all(not c["required"] or c["status"] == "pass" for c in checks)
-    return dict(profile="suite" if suite else "source", checks=checks, hardware=data,
+    return dict(profile="suite" if suite else "source", checks=checks, hardware=data, toolchain=toolchain,
                 compiler_present=compiler, checker_present=checker, verification="not_run",
                 checks_passed=ready)
 
@@ -477,6 +522,8 @@ def inspect(args):
 def show(label, report):
     print(label, " ".join(f"{k}={round(v, 2) if isinstance(v, float) else v}"
                           for k, v in report["hardware"].items()))
+    if report.get("toolchain"):
+        print("Toolchain", " ".join(f"{k}={v}" for k, v in report["toolchain"].items()))
     for c in report["checks"]:
         print(f'{c["status"]:12} {c["name"]} {c["hint"]}'.rstrip(),
               "" if c["required"] else "(informational)")

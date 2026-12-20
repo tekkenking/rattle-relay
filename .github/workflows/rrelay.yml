@@ -89,7 +89,9 @@ jobs:
           guest = report['docker']['report']
           assert guest['verification'] == 'not_run'
           checks = {c['name']:c['status'] for c in guest['checks']}
-          for name in ('checkout', 'host', 'gcc', 'bash', 'rustup', 'cargo', 'rustc', 'bazel'):
+          for name in ('checkout', 'host', 'gcc', 'bash', 'rustup', 'cargo', 'rustc', 'bazel',
+                       'bash_version', 'coreutils_version', 'gcc_version', 'rustc_version',
+                       'cargo_version', 'rust_channel', 'musl_target'):
               assert checks[name] == 'pass', name
           PY
       - name: Check exported sources and Docker storage without starting the compiler

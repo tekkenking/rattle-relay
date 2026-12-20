@@ -191,6 +191,62 @@ class DoctorTests(unittest.TestCase):
         sleep.assert_not_called()
         self.assertNotIn("swap_out_bytes", report["hardware"])
 
+    def guest_tools(self, **overrides):
+        tools = {"bash": "GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)",
+                 "realpath": "realpath (GNU coreutils) 9.1",
+                 "rustup show": "nightly-2026-08-15-x86_64-unknown-linux-gnu (default)",
+                 "rustup target": "x86_64-unknown-linux-gnu\nx86_64-unknown-linux-musl",
+                 "rustc": "rustc 1.99.0-nightly (abcdef 2026-08-14)",
+                 "cargo": "cargo 1.99.0-nightly (abcdef 2026-08-11)", "gcc": "12.2.0"}
+        tools.update(overrides)
+        def probe(*args, timeout):
+            self.assertEqual(timeout, 3)
+            return tools[" ".join(args[:2]) if args[0] == "rustup" else args[0]]
+        with patch.dict(os.environ, RRELAY_GUEST_CHECK="1"), patch(
+                "rrelay.output", side_effect=probe), patch(
+                "rrelay.rust_channel", return_value="nightly-2026-08-15"):
+            report = rrelay.diagnose(Path("/src"))
+        return report["toolchain"], {c["name"]: c["status"] for c in report["checks"]}
+
+    def test_guest_toolchain_versions(self):
+        versions, checks = self.guest_tools()
+        self.assertEqual(versions["rust_channel"], "nightly-2026-08-15")
+        self.assertEqual(versions["gcc"], "12.2.0")
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target",
+                    "rustc_version", "cargo_version", "gcc_version"):
+            self.assertEqual(checks[key], "pass", key)
+
+    def test_guest_incompatible_versions(self):
+        _, checks = self.guest_tools(bash="GNU bash, version 4.3.0",
+            realpath="realpath (GNU coreutils) 8.30",
+            **{"rustup show": "nightly-2026-08-14-x86_64-unknown-linux-gnu (default)",
+               "rustup target": "x86_64-unknown-linux-gnu"})
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target"):
+            self.assertEqual(checks[key], "unsupported", key)
+
+    def test_guest_unknown_versions(self):
+        _, checks = self.guest_tools(bash=None, realpath="unrecognized version 9.9",
+            gcc="", rustc="error", cargo=None, **{"rustup show": None, "rustup target": None})
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target",
+                    "rustc_version", "cargo_version", "gcc_version"):
+            self.assertEqual(checks[key], "unknown", key)
+
+    def test_guest_pin_is_read_from_checkout(self):
+        pin = self.root / "antt/rust-toolchain.toml"
+        with patch("rrelay.read", side_effect=lambda path: Path(path).read_text()):
+            for content in ("", "bad toml", "[toolchain]\nchannel = 1",
+                            '[toolchain]\nchannel = "nightly"'):
+                pin.write_text(content)
+                self.assertIsNone(rrelay.rust_channel(self.root))
+            pin.write_text('[toolchain]\nchannel = "nightly-2026-08-15"')
+            expected = "nightly-2026-08-15" if sys.version_info >= (3, 11) else None
+            self.assertEqual(rrelay.rust_channel(self.root), expected)
+
+    def test_host_does_not_execute_guest_tools(self):
+        with patch("rrelay.guest_toolchain") as probe:
+            self.run_json()
+        probe.assert_not_called()
+
     def test_supported_guest_wins(self):
         guest = rrelay.diagnose(self.root)
         self.mock("platform.system", "Darwin")

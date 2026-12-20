@@ -17,6 +17,8 @@ Setup builds the local `rrelay-dev:0.1.0-dev1` image. Plain `rrelay setup` does 
 
 Plain `doctor` tries Docker when a required host check fails or is uncertain in a valid checkout. Use `--host` to avoid Docker entirely. The guest probe uses the existing local image without pulling it, disables networking and mounts the checkout read-only. Trust the image before probing. The host compiler path is inspected in the mounted tree. A file’s presence cannot establish binary compatibility. The guest disk check uses the image working volume. The reported Linux physical memory is what the guest kernel sees. CPU affinity, cgroup limits and swap may differ from the VM configuration. Some nested limits and Windows page-file details may be unavailable.
 
+The network-disabled guest also checks Bash 4.4+, GNU coreutils 8.31+, the active Rust toolchain against the nightly in `antt/rust-toolchain.toml`, and the installed `x86_64-unknown-linux-musl` target. It reads GCC, rustc and Cargo versions and reports them in `docker.report.toolchain`. A confirmed mismatch blocks the guest. An unreadable pin or failed version probe leaves the check unknown. No repository scripts run during these checks. Bazelisk is checked for presence only, since invoking it could trigger a download. These observations do not establish successful compilation or proof readiness.
+
 | Exit | Meaning |
 |---|---|
 | 0 | Required environment checks passed |
