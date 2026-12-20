@@ -80,13 +80,58 @@ def mac():
     arm = sysctl("hw.optional.arm64") == "1" or platform.machine() == "arm64"
     flag = sysctl("hw.optional.avx2_0")
     features = sysctl("machdep.cpu.leaf7_features") or ""
-    swap = re.search(r"total\s*=\s*([\d.]+)([KMGT])", sysctl("vm.swapusage") or "")
+    usage = sysctl("vm.swapusage") or ""
+    swap = {key: float(value) * 1024 ** ("KMGT".index(unit) - 2)
+            for key, value, unit in re.findall(
+                r"\b(total|used|free)\s*=\s*(\d+(?:\.\d+)?)([KMGT])\b", usage)}
     return dict(arch="arm64" if arm else platform.machine(), apple_silicon=arm,
                 cpus=number(sysctl("hw.logicalcpu")) or os.cpu_count(),
                 physical_gib=gib(number(sysctl("hw.memsize"))),
-                swap_gib=float(swap[1]) * 1024 ** ("KMGT".index(swap[2])-2) if swap else None,
+                swap_gib=swap.get("total"), swap_used_gib=swap.get("used"),
+                swap_free_gib=swap.get("free"),
+                memory_pressure_level=number(sysctl("kern.memorystatus_vm_pressure_level")),
                 avx2=False if arm else (flag == "1" if flag in ("0", "1") else
                                          ("AVX2" in features.upper() if features else None)))
+
+
+def paging_counters():
+    """Cumulative swap bytes in and out on the local machine, never the Docker guest."""
+    system = platform.system()
+    if system == "Darwin":
+        raw = output("vm_stat") or ""
+        size = re.search(r"page size of (\d+) bytes", raw)
+        if not size:
+            return None
+        page = int(size[1])
+        values = re.findall(r"^Swap(ins|outs):\s+(\d+)\.?$", raw, re.M)
+        keys = ("ins", "outs")
+    elif system == "Linux":
+        try:
+            page = os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, AttributeError):
+            return None
+        values = re.findall(r"^(pswpin|pswpout) +(\d+)$", read("/proc/vmstat"), re.M)
+        keys = ("pswpin", "pswpout")
+    else:
+        return None
+    counters = dict(values)
+    if page <= 0 or not all(key in counters for key in keys):
+        return None
+    return tuple(int(counters[key]) * page for key in keys)
+
+
+def sample_paging(seconds):
+    sample = dict(swap_sample_seconds=None, swap_in_bytes=None, swap_out_bytes=None)
+    before = paging_counters()
+    if before is None:
+        return sample
+    started = time.monotonic()
+    time.sleep(seconds)
+    after = paging_counters()
+    if after is not None and all(b >= a for a, b in zip(before, after)):
+        sample.update(swap_sample_seconds=round(time.monotonic() - started, 3),
+                      swap_in_bytes=after[0] - before[0], swap_out_bytes=after[1] - before[1])
+    return sample
 
 
 def windows():
@@ -259,7 +304,8 @@ def stream_source(root, rev, manifest, cid):
         return rc or client.wait()
 
 
-def diagnose(root, suite=False):
+def diagnose(root, suite=False, sample_seconds=None):
+    sample = sample_paging(sample_seconds) if sample_seconds else None
     data = hardware(Path.cwd() if os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src") else root)
     checks = []
 
@@ -299,6 +345,16 @@ def diagnose(root, suite=False):
             check("shell_checkout", not eol["working_crlf"],
                   "CRLF checkout. Use a separate clean checkout for native scripts. Docker validates HEAD.",
                   "warning", False)
+    if data["os"] == "Darwin":
+        pressure = data.get("memory_pressure_level")
+        check("memory_pressure", None if pressure is None else pressure == 1,
+              "Check macOS memory pressure in Activity Monitor before a long build.", "warning", False)
+    if sample is not None:
+        data.update(sample)
+        written = data["swap_out_bytes"]
+        check("swap_activity", None if written is None else written == 0,
+              "Host swap writes observed. Check sustained paging before starting a build."
+              if written else "Host paging counters unavailable or reset.", "warning", False)
     swap = data.get("swap_gib")
     check("swap", None if swap is None else swap > 0,
           "Check swap and monitor memory pressure during bootstrap.", "warning", False)
@@ -377,7 +433,7 @@ def verdict(report):
 
 
 def inspect(args):
-    host = diagnose(args.root, args.suite)
+    host = diagnose(args.root, args.suite, args.sample_seconds)
     docker = None
     chosen, selected, code = host, "host", verdict(host)
     if args.docker or (not args.host and code and host["checks"][0]["status"] == "pass"):
@@ -400,6 +456,14 @@ def inspect(args):
     else:
         if not args.docker:
             show("Host", host)
+        elif args.sample_seconds:
+            h = host["hardware"]
+            print("Host paging:", " ".join(f"{k}={h[k]}" for k in
+                  ("swap_sample_seconds", "swap_in_bytes", "swap_out_bytes", "memory_pressure_level")
+                  if k in h))
+            for check in host["checks"]:
+                if check["name"] in ("swap_activity", "memory_pressure") and check["hint"]:
+                    print(check["status"], check["hint"])
         if docker:
             print("Docker:", docker.get("provider", ""), docker.get("version", ""),
                   docker["status"], docker["hint"], "CPUs:", docker.get("cpus"),
@@ -601,6 +665,8 @@ def main(argv=None):
     doctor.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
     doctor.add_argument("--suite", action="store_true", help="Require full suite prerequisites")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument("--sample-seconds", type=positive, metavar="N",
+                        help="Sample local macOS or Linux swap activity for N seconds (1–300)")
     prepare = commands.add_parser("setup", help="Build the local development image")
     prepare.add_argument("--source", action="store_true", help="Build the source development image")
     compile_cmd = commands.add_parser("build", help="Bootstrap a clean Git revision in Docker")
@@ -610,6 +676,8 @@ def main(argv=None):
     compile_cmd.add_argument("--jobs", type=positive, default=1)
     compile_cmd.add_argument("--memory-gib", type=positive, help="Optional per-container RAM cap")
     args = parser.parse_args(argv)
+    if args.command == "doctor" and args.sample_seconds and args.sample_seconds > 300:
+        doctor.error("--sample-seconds must be between 1 and 300")
     try:
         if args.command == "doctor":
             return inspect(args)

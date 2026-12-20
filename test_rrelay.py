@@ -113,6 +113,84 @@ class DoctorTests(unittest.TestCase):
             code = rrelay.main(["doctor", "--root", str(self.root), "--json", *args])
         return code, json.loads(stream.getvalue())
 
+    def test_mac_swap_usage_and_pressure(self):
+        self.mock("platform.system", "Darwin")
+        self.mock("output", None).side_effect = lambda *args: {
+            "vm.swapusage": "total = 25.00G  used = 24370.50M  free = 1229.50M  (encrypted)",
+            "kern.memorystatus_vm_pressure_level": "2",
+        }.get(args[-1])
+        report = rrelay.diagnose(self.root)
+        h = report["hardware"]
+        self.assertEqual(h["swap_gib"], 25)
+        self.assertEqual(h["swap_used_gib"], 24370.5 / 1024)
+        self.assertEqual(h["swap_free_gib"], 1229.5 / 1024)
+        self.assertEqual(h["memory_pressure_level"], 2)
+        check = next(c for c in report["checks"] if c["name"] == "memory_pressure")
+        self.assertEqual((check["status"], check["required"]), ("warning", False))
+
+    def test_mac_missing_swap_data_is_unknown(self):
+        self.mock("output", None)
+        h = rrelay.mac()
+        for field in ("swap_gib", "swap_used_gib", "swap_free_gib", "memory_pressure_level"):
+            self.assertIsNone(h[field])
+
+    def test_mac_paging_sample_uses_reported_page_size(self):
+        self.mock("platform.system", "Darwin")
+        samples = iter(["Swapins: 25.\nSwapouts: 100.", "Swapins: 27.\nSwapouts: 105."])
+        def output(*args):
+            if args[0] == "vm_stat":
+                return "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" + next(samples)
+            return None
+        self.mock("output", None).side_effect = output
+        with patch("rrelay.time.sleep") as sleep:
+            code, report = self.auto("--host", "--sample-seconds", "3")
+        sleep.assert_called_once_with(3)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["hardware"]["swap_in_bytes"], 32768)
+        self.assertEqual(report["hardware"]["swap_out_bytes"], 81920)
+        self.assertEqual(report["verification"], "not_run")
+
+    def test_linux_paging_report_is_host_only(self):
+        guest = rrelay.diagnose(self.root)
+        self.mock("container", dict(provider="Colima", status="pass", report=guest))
+        samples = iter(["pswpin 5\npswpout 10", "pswpin 5\npswpout 12"])
+        self.mock("read", "").side_effect = lambda path: (next(samples) if path == "/proc/vmstat"
+            else "flags : avx2\nMemTotal: 33554432 kB")
+        with patch("rrelay.time.sleep"), patch("rrelay.os.sysconf", return_value=4096, create=True):
+            code, report = self.auto("--docker", "--sample-seconds", "1")
+        self.assertEqual(code, 0)
+        self.assertNotIn("swap_out_bytes", report["hardware"])
+        self.assertEqual(report["host"]["hardware"]["swap_in_bytes"], 0)
+        self.assertEqual(report["host"]["hardware"]["swap_out_bytes"], 8192)
+
+    def test_unavailable_or_reset_paging_counters(self):
+        for end in (None, (1, 1), (5, 2)):
+            with self.subTest(end=end), patch("rrelay.time.sleep"), patch(
+                    "rrelay.paging_counters", side_effect=[(2, 3), end]):
+                code, report = self.auto("--host", "--sample-seconds", "1")
+                self.assertEqual(code, 0)
+                self.assertIsNone(report["hardware"]["swap_out_bytes"])
+                self.assertIsNone(report["hardware"]["swap_in_bytes"])
+
+    def test_paging_status_does_not_change_environment_verdict(self):
+        for after, status in [((1, 0), "pass"), ((1, 1), "warning"), (None, "unknown")]:
+            with self.subTest(after=after), patch("rrelay.time.sleep"), patch(
+                    "rrelay.paging_counters", side_effect=[(0, 0), after]):
+                code, checks = self.run_json("--sample-seconds", "1")
+                self.assertEqual((code, checks["swap_activity"]), (0, status))
+
+    def test_bounded_sample_duration(self):
+        for value in ("0", "-1", "301", "1.2"):
+            with self.subTest(value=value), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ex:
+                rrelay.main(["doctor", "--host", "--sample-seconds", value])
+            self.assertEqual(ex.exception.code, 2)
+
+    def test_default_doctor_does_not_wait(self):
+        with patch("rrelay.time.sleep") as sleep:
+            _, report = self.auto("--host")
+        sleep.assert_not_called()
+        self.assertNotIn("swap_out_bytes", report["hardware"])
+
     def test_supported_guest_wins(self):
         guest = rrelay.diagnose(self.root)
         self.mock("platform.system", "Darwin")

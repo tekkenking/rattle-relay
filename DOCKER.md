@@ -26,6 +26,14 @@ Plain `doctor` tries Docker when a required host check fails or is uncertain in 
 
 The selected environment appears at the JSON top level. If Docker was attempted, inspect `host`, `docker.status` and `docker.report` separately. A responsive daemon alone cannot pass. The source profile treats 16 to under 32 GiB as experimental. The 16 GiB floor is a diagnostic policy, not a measured minimum. A missing compiler or AnTT is expected before bootstrap. The suite profile requires both, 32 GiB RAM and 100 GiB free. Zero swap is an advisory warning. No environment verdict proves a program.
 
+## Check host paging before a long build
+
+Run `rrelay doctor --docker --sample-seconds 30` to measure host swap activity alongside the guest report. Use `--host` to avoid contacting Docker. The sample is optional and takes 1 to 300 seconds on macOS or Linux. Without this flag the command does not wait for a second reading.
+
+With `--json`, look under `host.hardware` when Docker was probed, or `hardware` for a host-only check. The fields `swap_in_bytes` and `swap_out_bytes` are host-wide changes during `swap_sample_seconds`. They include other applications. Missing or reset counters yield `null`. On macOS, `swap_used_gib` and `swap_free_gib` refer to the current swap allocation, which can change. The `memory_pressure_level` field reports the raw macOS reading when available.
+
+The `swap` check reports capacity. The separate `swap_activity` check warns if the sample recorded any writes. Both are advisory. A quiet sample cannot predict pressure under compiler load. Recheck while the machine is doing representative work, and monitor throughout the run.
+
 ## Check storage and source integrity first
 
 Run this from a clean checkout after building the image.
