@@ -26,6 +26,32 @@ Plain `doctor` tries Docker when a required host check fails or is uncertain in 
 
 The selected environment appears at the JSON top level. If Docker was attempted, inspect `host`, `docker.status` and `docker.report` separately. A responsive daemon alone cannot pass. The source profile treats 16 to under 32 GiB as experimental. The 16 GiB floor is a diagnostic policy, not a measured minimum. A missing compiler or AnTT is expected before bootstrap. The suite profile requires both, 32 GiB RAM and 100 GiB free. Zero swap is an advisory warning. No environment verdict proves a program.
 
+## Check storage and source integrity first
+
+Run this from a clean checkout after building the image.
+
+```sh
+rrelay build --docker --check-only
+```
+
+This command starts a temporary, network-disabled container and stops before running repository scripts. Use it to test the entire export even when the host checkout still has Windows line endings.
+
+The build checks the Docker writable filesystem independently of the host checkout. It stops if the probe fails, fewer than 15 GiB are free before unpacking, the filesystem cannot hold the tracked files, or fewer than 10 GiB remain after unpacking. Below 30 GiB free it warns about limited headroom. These are provisional safety budgets. They do not predict peak usage. The separate full-suite budget is 100 GiB. A VM sparse disk may also depend on free space on the host. Before a long build, check both.
+
+```sh
+df -h .
+docker system df -v
+docker ps -a --size
+# For Colima with its standard data mount
+colima ssh -- df -h /mnt/lima-colima
+```
+
+Stopped build containers can retain large writable layers. Review their contents before removing any specific container. The CLI does not prune images, delete existing containers or resize disks.
+
+Git's autocrlf option can change a tar export even when the index has LF. Repository attributes specify LF for shell scripts. The exporter overrides autocrlf and the default EOL only for its Git process. Before bootstrap, the container compares the extracted paths, blob IDs, symlink targets and executable bits with the same Git revision. CRLF shell scripts, missing files and unexpected conversions stop the build. No working files are rewritten.
+
+If doctor reports existing CRLF checkouts, inspect `git ls-files --eol -- '*.sh'`. Preserve local work. For a separate native checkout, use `git worktree add --detach ../rrelay-lf HEAD` from the updated repository. Do not change global Git settings or run bulk line-ending conversions. A clean existing CRLF worktree can still use the independently checked Docker export.
+
 ## Run a limited bootstrap experiment
 
 Use a clean, trusted Git checkout. Expect a long running, networked build with substantial disk usage. The following example limits a single build to one CPU and 18 GiB of RAM. Choose a cap below the available VM budget. Docker swap policy still applies.

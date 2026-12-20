@@ -132,6 +132,133 @@ def executable(path):
     return path.is_file() and os.access(path, os.X_OK)
 
 
+# Advisory checkout diagnostics. The build consumes a separately checked Git tree.
+def checkout_eol(root):
+    try:
+        rows = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "--eol", "-z", "--", "*.sh", "*.bash"],
+            timeout=20, stderr=subprocess.DEVNULL).split(b"\0")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    rows = [r.split(b"\t", 1)[0].split() for r in rows if r]
+    return dict(tracked=len(rows),
+                index_crlf=sum(r[0] in (b"i/crlf", b"i/mixed") for r in rows),
+                working_crlf=sum(r[1] in (b"w/crlf", b"w/mixed") for r in rows))
+
+
+# These are operational budgets, not measured peak usage.
+SOURCE_GIB = 10
+RESERVE_GIB = 5
+BUILD_GIB = SOURCE_GIB + RESERVE_GIB
+STORAGE_HINT = ("Inspect docker system df -v and docker ps -a --size. On Colima check "
+                "colima ssh -- df -h /mnt/lima-colima. Review retained builds before removing anything.")
+
+
+def storage_preflight(image):
+    # Probe the same image, user and writable layer as the build. No bind mount.
+    script = ("import os,shutil,json; s=os.statvfs('.'); "
+              "print(json.dumps([shutil.disk_usage('.').free, s.f_favail if s.f_files else None]))")
+    raw = output("docker", "run", "--rm", "--pull=never", "--platform=linux/amd64",
+                 "--network=none", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                 "--entrypoint", "python3", image, "-I", "-c", script, timeout=30)
+    try:
+        free, inodes = json.loads(raw or "null")
+        if type(free) is not int or free < 0 or (inodes is not None and type(inodes) is not int):
+            raise ValueError
+    except (TypeError, ValueError):
+        print("Docker writable storage unknown. " + STORAGE_HINT, file=sys.stderr)
+        return 3
+    print(f"Docker writable layer: {free / GIB:.2f} GiB free, {inodes} free inodes.")
+    if free < BUILD_GIB * GIB or (inodes is not None and inodes < 1):
+        print(f"Insufficient Docker storage. Allow {BUILD_GIB} GiB before extraction. "
+              + STORAGE_HINT, file=sys.stderr)
+        return 1
+    if free < 2 * BUILD_GIB * GIB:
+        print("Warning: limited Docker headroom. " + STORAGE_HINT, file=sys.stderr)
+    return 0
+
+
+def archive_command(root, rev):
+    # git archive otherwise honours the caller's autocrlf setting, even for HEAD.
+    return ["git", "-C", str(root), "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+            "archive", "--format=tar", rev]
+
+
+# Runs with isolated Python in a fresh image, before any repository script.
+# stdin is the NUL-separated ls-tree manifest followed by the binary Git tar.
+VERIFY_TREE = r"""
+import hashlib, os, shutil, stat, subprocess, sys
+
+def require(ok, message):
+    if not ok:
+        sys.exit(message)
+
+def storage(gib, count):
+    disk = shutil.disk_usage(".").free
+    fs = os.statvfs(".")
+    print(f"Docker storage: {disk / 2**30:.2f} GiB free, {gib} GiB required", flush=True)
+    require(disk >= gib * 2**30, "Insufficient Docker storage. Check docker system df -v.")
+    require(not fs.f_files or fs.f_favail >= count, "Insufficient Docker inodes.")
+
+remaining = int(os.environ["MANIFEST_SIZE"])
+manifest = bytearray()
+while remaining:
+    chunk = os.read(0, min(remaining, 1024*1024))
+    require(chunk, "Incomplete Git manifest")
+    manifest.extend(chunk)
+    remaining -= len(chunk)
+entries = bytes(manifest).split(b"\0")
+require(entries.pop() == b"" and entries, "Invalid Git manifest")
+storage(int(os.environ["BEFORE_GIB"]), len(entries))
+subprocess.run(["tar", "-xf", "-"], check=True)
+scripts = 0
+expected = set()
+for entry in entries:
+    header, path = entry.split(b"\t", 1)
+    mode, kind, oid = header.split()
+    require(kind == b"blob" and mode in (b"100644", b"100755", b"120000"),
+            f"Unsupported Git mode for {path!r}")
+    expected.add(path)
+    meta = os.lstat(path)
+    if mode == b"120000":
+        require(stat.S_ISLNK(meta.st_mode), f"Expected symlink {path!r}")
+        content = os.readlink(path)
+    else:
+        require(stat.S_ISREG(meta.st_mode), f"Expected regular file {path!r}")
+        require(bool(meta.st_mode & 0o100) == (mode == b"100755"), f"Mode mismatch {path!r}")
+        with open(path, "rb") as stream:
+            content = stream.read()
+        if path.endswith((b".sh", b".bash")):
+            require(b"\r\n" not in content and not content.endswith(b"\r"),
+                    f"CRLF or trailing CR in {path!r}. Inspect committed bytes and Git attributes.")
+            scripts += 1
+    digest = hashlib.new("sha1" if len(oid) == 40 else "sha256")
+    digest.update(b"blob %d\0" % len(content))
+    digest.update(content)
+    require(digest.hexdigest().encode() == oid, f"Export differs from Git blob {path!r}")
+for folder, dirs, names in os.walk(b"."):
+    for name in names + [d for d in dirs if os.path.islink(os.path.join(folder, d))]:
+        path = os.path.relpath(os.path.join(folder, name), b".")
+        require(path in expected, f"Unexpected path {path!r}")
+require(b"rattle/bootstrap.sh" in expected and not os.path.islink("rattle/bootstrap.sh"),
+        "Missing regular rattle/bootstrap.sh")
+storage(int(os.environ["AFTER_GIB"]), 1)
+print(f"Source preflight passed for {len(entries)} Git entries and {scripts} shell scripts.")
+"""
+
+
+def stream_source(root, rev, manifest, cid):
+    with subprocess.Popen(["docker", "start", "-ai", cid], stdin=subprocess.PIPE) as client:
+        try:
+            client.stdin.write(manifest)
+            client.stdin.flush()
+            rc = subprocess.call(archive_command(root, rev), stdout=client.stdin)
+            client.stdin.close()
+        except BrokenPipeError:
+            return 1
+        return rc or client.wait()
+
+
 def diagnose(root, suite=False):
     data = hardware(Path.cwd() if os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src") else root)
     checks = []
@@ -156,9 +283,22 @@ def diagnose(root, suite=False):
           "Below or unable to confirm the 32 GiB recommendation. Measure a limited build first.",
           "warning" if ram is not None and ram >= 16 and not suite else "insufficient")
     disk = data["disk_gib"]
-    minimum_disk = 100 if suite else 10
+    guest = os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src")
+    data["disk_scope"] = "docker" if guest else "checkout"
+    minimum_disk = 100 if suite else BUILD_GIB if guest else SOURCE_GIB
     check("disk", None if disk is None else disk >= minimum_disk,
           f"Check free space on the build volume ({minimum_disk} GiB budget).", "insufficient")
+    if guest and disk is not None and not suite and minimum_disk <= disk < 2 * BUILD_GIB:
+        check("headroom", False, STORAGE_HINT, "warning", False)
+    if not guest and checks[0]["status"] == "pass":
+        eol = checkout_eol(root)
+        if eol:
+            data["shell_eol"] = eol
+            check("shell_index", not eol["index_crlf"], "Inspect git ls-files --eol before building.",
+                  "unsupported")
+            check("shell_checkout", not eol["working_crlf"],
+                  "CRLF checkout. Use a separate clean checkout for native scripts. Docker validates HEAD.",
+                  "warning", False)
     swap = data.get("swap_gib")
     check("swap", None if swap is None else swap > 0,
           "Check swap and monitor memory pressure during bootstrap.", "warning", False)
@@ -282,7 +422,8 @@ BUILD_SCRIPT = """
 set -euo pipefail
 mkdir work
 cd work
-tar -xf -
+python3 -I -c "$VERIFY_TREE"
+if [ "$CHECK_ONLY" = 1 ]; then exit 0; fi
 grep -qw avx2 /proc/cpuinfo || { echo 'AVX2 unavailable in guest' >&2; exit 1; }
 export CARGO_BUILD_JOBS=$JOBS
 cores=$(python3 -c 'import os
@@ -304,35 +445,52 @@ def setup(root):
                                stdin=source)
 
 
-def build(root, jobs, memory):
+def build(root, jobs, memory, check_only=False):
     rev = output("git", "-C", str(root), "rev-parse", "--verify", "HEAD")
     if not rev or output("git", "-C", str(root), "status", "--porcelain", "-uno") != "":
         print("Use a clean Git checkout. Only committed files are built.", file=sys.stderr)
         return 1
-    if not output("docker", "image", "inspect", "--format", "{{.Id}}", IMAGE):
+    image = output("docker", "image", "inspect", "--format", "{{.Id}}", IMAGE)
+    if not image:
         print("Run rrelay setup --source first.", file=sys.stderr)
         return 1
+    code = storage_preflight(image)
+    if code:
+        return code
+    try:
+        manifest = subprocess.check_output(["git", "-C", str(root), "ls-tree", "-rz", rev])
+    except subprocess.CalledProcessError:
+        return 1
+    if not manifest:
+        print("No tracked source files.", file=sys.stderr)
+        return 1
+    eol = checkout_eol(root)
+    if eol and eol["working_crlf"]:
+        print(f"Warning: {eol['working_crlf']} CRLF shell checkouts. Verifying committed bytes instead.")
     cmd = ["docker", "create", "--pull=never", "--platform=linux/amd64",
            "--cap-drop=ALL", "--security-opt=no-new-privileges", "-i",
            "--cpus", str(jobs), "-e", f"JOBS={jobs}"]
     if memory:
         cmd.extend(["--memory", f"{memory}g"])
-    cid = output(*cmd, IMAGE, "bash", "-c", BUILD_SCRIPT, timeout=30)
+    cmd.extend(["-e", f"MANIFEST_SIZE={len(manifest)}", "-e", f"VERIFY_TREE={VERIFY_TREE}",
+                "-e", f"BEFORE_GIB={BUILD_GIB}", "-e", f"AFTER_GIB={SOURCE_GIB}",
+                "-e", f"CHECK_ONLY={int(check_only)}"])
+    if check_only:
+        cmd.extend(["--rm", "--network=none"])
+    cid = output(*cmd, image, "bash", "-c", BUILD_SCRIPT, timeout=30)
     if not cid or not re.fullmatch("[0-9a-f]{64}", cid):
         print("Docker could not create the build. Check engine resources.", file=sys.stderr)
         return 1
     print(f"Building {rev} in {cid} with {jobs} jobs. No host files are written.", flush=True)
     started = time.monotonic()
-    with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", rev],
-                          stdout=subprocess.PIPE) as archive:
-        rc = subprocess.call(["docker", "start", "-ai", cid], stdin=archive.stdout)
-        archive.stdout.close()
-        archive_rc = archive.wait()
+    rc = stream_source(root, rev, manifest, cid)
+    if check_only:
+        return rc
     state = output("docker", "inspect", "--format",
                    "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}", cid)
     print(f"Elapsed seconds: {time.monotonic()-started:.1f}. State, exit, OOM: {state}")
     print(f"Inspect with docker logs {cid}. Remove when finished with docker rm {cid}.")
-    if rc or archive_rc or state != "exited|0|false":
+    if rc or state != "exited|0|false":
         return 1
     print(f"Compiler in {cid}:/home/relaydev/work/rattle/build/rattle. No proof verdict.")
     return 0
@@ -346,7 +504,7 @@ def positive(value):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="rrelay")
-    parser.add_argument("--version", action="version", version="rrelay 0.1.0.dev1")
+    parser.add_argument("--version", action="version", version="rrelay 0.1.0.dev2")
     commands = parser.add_subparsers(required=True, dest="command")
     doctor = commands.add_parser("doctor", help="Check the host or a local development image")
     scope = doctor.add_mutually_exclusive_group()
@@ -359,6 +517,8 @@ def main(argv=None):
     prepare.add_argument("--source", action="store_true", help="Build the source development image")
     compile_cmd = commands.add_parser("build", help="Bootstrap a clean Git revision in Docker")
     compile_cmd.add_argument("--docker", action="store_true", required=True)
+    compile_cmd.add_argument("--check-only", action="store_true",
+                             help="Check storage and verify the extracted Git tree without bootstrap")
     compile_cmd.add_argument("--jobs", type=positive, default=1)
     compile_cmd.add_argument("--memory-gib", type=positive, help="Optional per-container RAM cap")
     args = parser.parse_args(argv)
@@ -367,7 +527,7 @@ def main(argv=None):
             return inspect(args)
         if args.command == "setup":
             return setup(Path.cwd())
-        return build(Path.cwd(), args.jobs, args.memory_gib)
+        return build(Path.cwd(), args.jobs, args.memory_gib, args.check_only)
     except OSError as error:
         print(f"Check Docker, Git and file access: {error}", file=sys.stderr)
         return 1

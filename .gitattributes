@@ -1,0 +1,5 @@
+# Linux shell entry points must stay executable with Unix line endings.
+*.sh text eol=lf
+*.bash text eol=lf
+.gitattributes text eol=lf
+Dockerfile text eol=lf

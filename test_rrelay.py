@@ -1,4 +1,7 @@
 """Exercise doctor without installing a compiler or invoking host binaries."""
+import os
+import subprocess
+import sys
 import io
 import json
 import tempfile
@@ -175,6 +178,7 @@ class DoctorTests(unittest.TestCase):
     def test_bad_probe(self):
         self.mock("engine", {"status": "pass"})
         self.mock("output", "sha256:example")
+        self.mock("checkout_eol", None)
         self.mock("subprocess.run", unittest.mock.Mock(returncode=0, stdout="{}"))
         self.assertEqual(self.auto("--docker")[0], 3)
 
@@ -185,8 +189,10 @@ class DoctorTests(unittest.TestCase):
     def test_build_limits_and_oom(self):
         out = self.mock("output", None)
         out.side_effect = ["123", "", "image", "a"*64, "exited|137|true"]
-        with patch("rrelay.subprocess.Popen") as proc, patch("rrelay.subprocess.call", return_value=137):
-            proc.return_value.__enter__.return_value.wait.return_value = 0
+        self.mock("checkout_eol", None)
+        self.mock("storage_preflight", 0)
+        self.mock("subprocess.check_output", b"manifest")
+        with patch("rrelay.stream_source", return_value=137):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(rrelay.build(self.root, 2, 18), 1)
         cmd = out.call_args_list[3].args
@@ -204,3 +210,115 @@ class DoctorTests(unittest.TestCase):
         self.mock("output", None).side_effect = ["123", " M rrelay.py"]
         with patch("sys.stderr", io.StringIO()):
             self.assertEqual(rrelay.build(self.root, 1, None), 1)
+
+    def test_storage_blocks_before_build_container(self):
+        for disk, code in [(None, 3), ("not JSON", 3), ("[null, 42]", 3),
+                           ("[5, 400]", 1), (f"[{40*rrelay.GIB}, 0]", 1)]:
+            with self.subTest(disk=disk), patch("rrelay.output") as out:
+                out.side_effect = ["rev", "", "image", disk]
+                with patch("sys.stderr", io.StringIO()), redirect_stdout(io.StringIO()):
+                    self.assertEqual(rrelay.build(self.root, 1, None), code)
+                self.assertEqual(out.call_args.args[:3], ("docker", "run", "--rm"))
+                self.assertNotIn("--mount", out.call_args.args)
+
+    def test_colima_26_gib_warning(self):
+        out = self.mock("output", f"[{26*rrelay.GIB}, 500000]")
+        with patch("sys.stderr", io.StringIO()) as err, redirect_stdout(io.StringIO()):
+            self.assertEqual(rrelay.storage_preflight("image"), 0)
+        self.assertIn("headroom", err.getvalue())
+        self.assertIn("colima ssh", err.getvalue())
+        self.assertNotIn("prune", str(out.call_args))
+
+    def test_preflight_only(self):
+        out = self.mock("output", None)
+        out.side_effect = ["rev", "", "image", f"[{35*rrelay.GIB}, 900000]", "c"*64]
+        self.mock("subprocess.check_output", b"manifest")
+        self.mock("checkout_eol", None)
+        self.mock("stream_source", 0)
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(rrelay.build(self.root, 1, None, True), 0)
+        self.assertIn("CHECK_ONLY=1", out.call_args.args)
+        self.assertIn("--rm", out.call_args.args)
+        self.assertIn("--network=none", out.call_args.args)
+
+
+@unittest.skipIf(os.name == "nt", "Linux container integration requires POSIX tar and Bash")
+class ExportTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="test checkout ")
+        self.addCleanup(tmp.cleanup)
+        self.repo = Path(tmp.name) / "repo"
+        self.repo.mkdir()
+        self.shell = self.repo / "rattle/bootstrap.sh"
+        self.shell.parent.mkdir()
+        self.source = b"#!/bin/bash\nexit 99\n"
+        self.shell.write_bytes(self.source)
+        self.shell.chmod(0o755)
+        (self.repo / "fixture.bin").write_bytes(b"\x00\xff\r\n")
+        (self.repo / "link").symlink_to("rattle/bootstrap.sh")
+        self.git("init", "-q")
+        self.git("config", "core.autocrlf", "false")
+        self.git("add", ".")
+        self.original = self.git("write-tree").strip().decode()
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args])
+
+    def export(self, tree):
+        return subprocess.check_output(rrelay.archive_command(self.repo, tree))
+
+    def verify(self, tree, archive, before=0, after=0):
+        manifest = self.git("ls-tree", "-rz", tree)
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(os.environ, MANIFEST_SIZE=str(len(manifest)), VERIFY_TREE=rrelay.VERIFY_TREE,
+                       BEFORE_GIB=str(before), AFTER_GIB=str(after), CHECK_ONLY="1")
+            result = subprocess.run(["bash", "-c", rrelay.BUILD_SCRIPT], cwd=folder,
+                                    env=env, input=manifest + archive, capture_output=True)
+            if not result.returncode:
+                work = Path(folder) / "work"
+                self.assertEqual((work / "rattle/bootstrap.sh").read_bytes(), self.source)
+                self.assertEqual((work / "fixture.bin").read_bytes(), b"\x00\xff\r\n")
+                self.assertTrue((work / "link").is_symlink())
+            return result
+
+    def test_real_git_modes_and_checkout(self):
+        (self.repo / ".gitattributes").write_bytes(Path(__file__).with_name(".gitattributes").read_bytes())
+        self.git("add", ".gitattributes")
+        tree = self.git("write-tree").strip().decode()
+        for mode in ("true", "false", "input"):
+            with self.subTest(mode=mode):
+                self.git("config", "core.autocrlf", mode)
+                self.shell.unlink()
+                self.git("checkout-index", "rattle/bootstrap.sh")
+                self.assertEqual(self.shell.read_bytes(), self.source)
+                self.shell.write_bytes(self.source.replace(b"\n", b"\r\n"))
+                self.assertEqual(rrelay.checkout_eol(self.repo)["working_crlf"], 1)
+                for rev in (self.original, tree):
+                    r = self.verify(rev, self.export(rev))
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertIn(b"\r\n", self.shell.read_bytes())
+                self.assertEqual(self.git("config", "core.autocrlf").strip().decode(), mode)
+
+    def test_original_archive_crlf_rejected(self):
+        archive = self.git("-c", "core.autocrlf=true", "archive", "--format=tar", self.original)
+        result = self.verify(self.original, archive)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"CRLF", result.stderr)
+
+    def test_committed_crlf_rejected(self):
+        self.shell.write_bytes(self.source.replace(b"\n", b"\r\n"))
+        self.git("add", ".")
+        bad = self.git("write-tree").strip().decode()
+        self.assertIn(b"CRLF", self.verify(bad, self.export(bad)).stderr)
+
+    def test_byte_change_rejected(self):
+        archive = self.export(self.original).replace(b"exit 99", b"exit 98")
+        result = self.verify(self.original, archive)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"differs from Git blob", result.stderr)
+
+    def test_storage_before_and_after_unpack(self):
+        for before, after in [(10**8, 0), (0, 10**8)]:
+            result = self.verify(self.original, self.export(self.original), before, after)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"Insufficient Docker storage", result.stderr)
