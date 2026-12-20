@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Questions and design discussions
+    url: https://github.com/tekkenking/rattle-relay/discussions
+    about: Ask for help or discuss a larger idea before implementation.
+  - name: Sensitive findings
+    url: https://github.com/tekkenking/rattle-relay/blob/main/SECURITY.md
+    about: Read the security policy before disclosing any sensitive information.
