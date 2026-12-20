@@ -7,11 +7,11 @@ This fork welcomes contributions. The maintenance notice in the original Rattle 
 Use Python 3.10 or newer from the repository root. No compiler is needed to run these commands.
 
 ```sh
-python3 rrelay.py doctor
+python3 rrelay.py doctor --host
 python3 -m unittest -v test_rrelay
 ```
 
-To install the command in an isolated environment on Linux, run
+To install the command in an isolated environment on Linux or macOS, run
 
 ```sh
 python3 -m venv .venv
@@ -21,9 +21,9 @@ rrelay doctor --json
 rrelay doctor --suite
 ```
 
-You can also pass `--root PATH` after `doctor` to inspect another checkout. Exit 0 means the listed checks passed. Exit 1 means a failed or unknown check. Exit 2 indicates incorrect arguments. The default profile checks source layout, platform, AVX2, tool presence, a 32 GiB memory budget and 10 GiB free space. The suite profile requires 100 GiB free and a compiler executable too.
+Use `--root PATH` to inspect another checkout. On Windows use `py -3 -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. The CLI supports host and Linux guest diagnostics. Run `rrelay doctor --host` to avoid Docker. Plain doctor can start a short-lived container from the existing local development image if host checks fail. See [Docker setup, status codes and limited builds](DOCKER.md).
 
-Doctor checks tool presence only. It cannot establish versions, network access, all container limits, compiler authenticity or proof correctness. A machine with nominally 32 GiB may report less usable memory. See the [source guide](rattle/README.md) for exact requirements. Use an isolated environment for builds. Read [SECURITY.md](SECURITY.md) first.
+Exit 0 means required checks passed, 1 means a blocker, 2 means incorrect arguments and 3 means incomplete evidence or a resource warning. The CLI checks executable presence, not proof correctness, tool versions or network access. Read [SECURITY.md](SECURITY.md) before builds and the [source guide](rattle/README.md) for toolchain requirements.
 
 ## Choose a contribution
 

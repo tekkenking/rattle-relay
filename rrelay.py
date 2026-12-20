@@ -1,12 +1,17 @@
-"""Read-only host checks for the Rattle Relay source checkout."""
+"""Rattle Relay environment diagnostics and opt-in Docker source builds."""
 import argparse
 import json
 import os
 import platform
+import re
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 GIB = 1024 ** 3
+IMAGE = "rrelay-dev:0.1.0-dev1"
 
 
 def read(path):
@@ -16,80 +21,356 @@ def read(path):
         return ""
 
 
+def output(*args, timeout=6, stdin=None):
+    try:
+        result = subprocess.run(args, input=stdin, text=True, capture_output=True,
+                                timeout=timeout, errors="replace", check=False)
+        return result.stdout.strip() if result.returncode == 0 else None
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def number(text):
+    return int(text) if text and text.isdecimal() else None
+
+
+def gib(value):
+    return value / GIB if value is not None else None
+
+
+def minimum(*values):
+    return min((v for v in values if v is not None), default=None)
+
+
 def avx2(cpuinfo):
     flags = [line.partition(":")[2].split() for line in cpuinfo.splitlines()
              if line.partition(":")[0].strip() == "flags"]
     return all("avx2" in row for row in flags) if flags else None
 
 
-def memory_gib():
-    limits = []
-    for path in ("/sys/fs/cgroup/memory.max",
-                 "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
-        value = read(path).strip()
-        if value.isdecimal():
-            limits.append(int(value))
-    for line in read("/proc/meminfo").splitlines():
-        fields = line.split()
-        if len(fields) == 3 and fields[0] == "MemTotal:" and fields[1].isdecimal():
-            return min([int(fields[1]) * 1024] + limits) / GIB
-    return None
+def linux():
+    mem = {k: int(v) * 1024 for k, v in
+           re.findall(r"^(\w+):\s+(\d+) kB", read("/proc/meminfo"), re.M)}
+    def cg(name):
+        return read("/sys/fs/cgroup/" + name).strip()
+    limit = minimum(number(cg("memory.max")), number(cg("memory/memory.limit_in_bytes")))
+    if limit and limit >= 2 ** 60:
+        limit = None
+    used = number(cg("memory.current")) or number(cg("memory/memory.usage_in_bytes"))
+    free = max(0, limit - used) if limit is not None and used is not None else None
+    quota = cg("cpu.max").split()
+    if len(quota) != 2:
+        quota = [cg("cpu/cpu.cfs_quota_us"), cg("cpu/cpu.cfs_period_us")]
+    q, period = map(number, quota)
+    try:
+        affinity = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        affinity = os.cpu_count()
+    return dict(physical_gib=gib(mem.get("MemTotal")), limit_gib=gib(limit),
+                available_gib=gib(minimum(mem.get("MemAvailable"), free)),
+                swap_gib=gib(minimum(mem.get("SwapTotal"), number(cg("memory.swap.max")))),
+                cpus=minimum(affinity, q / period if q and period else None),
+                avx2=avx2(read("/proc/cpuinfo")),
+                wsl="microsoft" in platform.release().lower() or bool(os.getenv("WSL_DISTRO_NAME")))
+
+
+def mac():
+    def sysctl(key):
+        return output("sysctl", "-n", key)
+    arm = sysctl("hw.optional.arm64") == "1" or platform.machine() == "arm64"
+    flag = sysctl("hw.optional.avx2_0")
+    features = sysctl("machdep.cpu.leaf7_features") or ""
+    swap = re.search(r"total\s*=\s*([\d.]+)([KMGT])", sysctl("vm.swapusage") or "")
+    return dict(arch="arm64" if arm else platform.machine(), apple_silicon=arm,
+                cpus=number(sysctl("hw.logicalcpu")) or os.cpu_count(),
+                physical_gib=gib(number(sysctl("hw.memsize"))),
+                swap_gib=float(swap[1]) * 1024 ** ("KMGT".index(swap[2])-2) if swap else None,
+                avx2=False if arm else (flag == "1" if flag in ("0", "1") else
+                                         ("AVX2" in features.upper() if features else None)))
+
+
+def windows():
+    import ctypes
+    from ctypes import wintypes
+
+    class Memory(ctypes.Structure):
+        _fields_ = [("length", wintypes.DWORD), ("load", wintypes.DWORD)] + [
+            (key, ctypes.c_ulonglong) for key in
+            ("total", "free", "commit", "commit_free", "virtual", "virtual_free", "extended")]
+    info = Memory()
+    info.length = ctypes.sizeof(info)
+    result = dict(cpus=os.cpu_count(), wsl_cli=bool(shutil.which("wsl.exe")))
+    try:
+        kernel = ctypes.windll.kernel32
+        if kernel.GlobalMemoryStatusEx(ctypes.byref(info)):
+            result.update(physical_gib=gib(info.total), available_gib=gib(info.free),
+                          commit_limit_gib=gib(info.commit))
+        result["avx2"] = bool(kernel.IsProcessorFeaturePresent(40))
+    except (AttributeError, OSError):
+        pass
+    pages = output("powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                   "(Get-CimInstance Win32_PageFileUsage -ErrorAction Stop | "
+                   "Measure-Object AllocatedBaseSize -Sum).Sum")
+    size = number(pages)
+    result["swap_gib"] = size / 1024 if size is not None else None
+    return result
+
+
+def hardware(root):
+    system = platform.system()
+    data = dict(os=system, arch=platform.machine(), cpus=os.cpu_count())
+    data.update({"Linux": linux, "Darwin": mac, "Windows": windows}.get(system, dict)())
+    data["memory_gib"] = minimum(data.get("physical_gib"), data.get("limit_gib"))
+    try:
+        data["disk_gib"] = gib(shutil.disk_usage(root).free)
+    except OSError:
+        data["disk_gib"] = None
+    return data
+
+
+def executable(path):
+    return path.is_file() and os.access(path, os.X_OK)
 
 
 def diagnose(root, suite=False):
+    data = hardware(Path.cwd() if os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src") else root)
     checks = []
 
-    def check(name, passed, hint):
-        status = "unknown" if passed is None else ("pass" if passed else "fail")
-        checks.append(dict(name=name, status=status, hint="" if passed else hint))
+    def check(name, ok, hint, failure="missing", required=True):
+        status = "unknown" if ok is None else ("pass" if ok else failure)
+        checks.append(dict(name=name, status=status, required=required,
+                           hint="" if ok else hint))
 
     check("checkout", all((root / p).is_file() for p in
           ("rattle/bootstrap.sh", "antt/Cargo.toml")) and (root / "x86-model").is_dir(),
-          "Run from the repository root or supply --root PATH.")
-    check("host", platform.system() == "Linux" and
-          platform.machine().lower() in ("x86_64", "amd64"), "Use x86-64 Linux.")
-    check("avx2", avx2(read("/proc/cpuinfo")), "Check AVX2 availability on the host or VM.")
+          "Run at the repository root or pass --root PATH.")
+    check("host", data["os"] == "Linux" and data["arch"].lower() in ("x86_64", "amd64"),
+          "Use x86-64 Linux, WSL2 or a Linux container with AVX2.", "unsupported")
+    check("avx2", data.get("avx2"), "Check AVX2 exposure inside the Linux guest.", "unsupported")
     for tool, hint in [("gcc", "Install GCC."), ("bazel", "Install Bazelisk as bazel."),
-                       ("bash", "Install Bash 4.4 or later."),
-                       ("rustup", "Install rustup for the source build.")]:
+                       ("bash", "Install Bash 4.4 or later."), ("rustup", "Install rustup."),
+                       ("cargo", "Install Cargo with rustup."), ("rustc", "Install the pinned Rust toolchain.")]:
         check(tool, bool(shutil.which(tool)), hint)
-    ram = memory_gib()
+    ram = data.get("memory_gib")
     check("memory", None if ram is None else ram >= 32,
-          f'Allow 32 GiB for bootstrap and tests. Detected GiB: {round(ram, 2) if ram is not None else "unknown"}.')
-    try:
-        disk = int(shutil.disk_usage(root).free / GIB)
-    except OSError:
-        disk = None
-    minimum = 100 if suite else 10
-    check("disk", None if disk is None else disk >= minimum,
-          f"Allow at least {minimum} GiB free. Detected GiB: {disk}.")
-    compiler = root / "rattle/build/rattle"
-    present = compiler.is_file() and os.access(compiler, os.X_OK)
+          "Below or unable to confirm the 32 GiB recommendation. Measure a limited build first.",
+          "warning" if ram is not None and ram >= 16 and not suite else "insufficient")
+    disk = data["disk_gib"]
+    minimum_disk = 100 if suite else 10
+    check("disk", None if disk is None else disk >= minimum_disk,
+          f"Check free space on the build volume ({minimum_disk} GiB budget).", "insufficient")
+    swap = data.get("swap_gib")
+    check("swap", None if swap is None else swap > 0,
+          "Check swap and monitor memory pressure during bootstrap.", "warning", False)
+    compiler = executable(root / "rattle/build/rattle")
+    checker = executable(root / "rattle/build/cargo/release/antt") or bool(shutil.which("antt"))
+    check("compiler", compiler, "Build rattle/build/rattle from source.", required=suite)
+    check("antt", checker, "Build AnTT or run the bootstrap. Presence does not validate proofs.",
+          required=suite)
+    ready = all(not c["required"] or c["status"] == "pass" for c in checks)
+    return dict(profile="suite" if suite else "source", checks=checks, hardware=data,
+                compiler_present=compiler, checker_present=checker, verification="not_run",
+                checks_passed=ready)
+
+
+def engine():
+    if not shutil.which("docker"):
+        return dict(status="missing", hint="Install a Docker CLI and start a Linux engine.")
+    context = output("docker", "context", "show") or ""
+    raw = output("docker", "info", "--format",
+                 "{{.OSType}}|{{.OperatingSystem}}|{{.Name}}|{{.NCPU}}|{{.MemTotal}}|{{.ServerVersion}}")
+    if not raw or len(raw.split("|")) != 6:
+        return dict(status="unknown", hint="Check docker info, daemon access and the active context.")
+    system, osname, name, cores, ram, version = raw.split("|")
+    identity = (context + " " + name + " " + osname).lower()
+    provider = ("Colima" if "colima" in identity else
+                "Docker Desktop" if "desktop" in identity else "Docker Engine")
+    result = dict(provider=provider, version=version, cpus=number(cores),
+                  memory_gib=gib(number(ram)), status="pass", hint="")
+    if system.lower() != "linux":
+        result.update(status="unsupported", hint="Switch Docker to Linux containers.")
+    return result
+
+
+def container(root, suite):
+    info = engine()
+    if info["status"] != "pass":
+        return info
+    image_id = output("docker", "image", "inspect", "--format", "{{.Id}}", IMAGE)
+    if not image_id:
+        info.update(status="missing", hint="Build the local development image with rrelay setup --source.")
+        return info
+    if not all((root / p).is_file() for p in ("rattle/bootstrap.sh", "antt/Cargo.toml")) or not root.is_dir() or "," in str(root.resolve()):
+        info.update(status="unknown", hint="Choose an existing checkout without commas in its path.")
+        return info
+    cmd = ["docker", "run", "--rm", "--pull=never", "--network=none",
+           "--platform=linux/amd64", "-e", "RRELAY_GUEST_CHECK=1", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+           "--mount", f"type=bind,src={root.resolve()},dst=/src,readonly",
+           "-i", "--entrypoint", "python3", image_id, "-I", "-",
+           "doctor", "--host", "--root", "/src", "--json"]
     if suite:
-        check("compiler", present, "Build the compiler first. See rattle/README.md.")
-    return dict(profile="suite" if suite else "source", checks=checks,
-                compiler_present=present, verification="not_run",
-                checks_passed=all(c["status"] == "pass" for c in checks))
+        cmd.append("--suite")
+    try:
+        result = subprocess.run(cmd, input=read(__file__), capture_output=True,
+                                text=True, timeout=30, errors="replace")
+        guest = json.loads(result.stdout)
+        if (result.returncode not in (0, 1, 3) or not isinstance(guest, dict)
+                or not isinstance(guest.get("checks"), list) or len(guest["checks"]) < 3
+                or not all(isinstance(c, dict) and {"name", "status", "hint", "required"} <= c.keys()
+                           for c in guest["checks"])
+                or not {"hardware", "compiler_present", "checker_present", "profile"} <= guest.keys()
+                or verdict(guest) != result.returncode
+                or guest.get("selected") != "host" or guest.get("verification") != "not_run"
+                or guest.get("checks_passed") is not (result.returncode == 0)):
+            raise ValueError
+        info["report"] = guest
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        info.update(status="unknown", hint="Inspect the image, file sharing and Docker bind mount. Retry --docker.")
+    return info
+
+
+def verdict(report):
+    required = {c["status"] for c in report["checks"] if c["required"]}
+    if required - {"pass", "warning", "unknown"}:
+        return 1
+    return 0 if required == {"pass"} else 3
+
+
+def inspect(args):
+    host = diagnose(args.root, args.suite)
+    docker = None
+    chosen, selected, code = host, "host", verdict(host)
+    if args.docker or (not args.host and code and host["checks"][0]["status"] == "pass"):
+        docker = container(args.root, args.suite)
+        guest = docker.get("report")
+        other = verdict(guest) if guest else (3 if docker["status"] == "unknown" else 1)
+        if args.docker or (guest and (other == 0 or (other == 3 and code == 1)
+                                     or (code == 1 and host["checks"][1]["status"] == "unsupported"
+                                         and guest["checks"][1]["status"] == "pass"))):
+            chosen, selected, code = guest, "docker", other
+    if chosen is None:
+        chosen = dict(checks=[dict(name="docker", status=docker["status"], hint=docker["hint"],
+                                   required=True)], checks_passed=False, compiler_present=None,
+                      checker_present=None, hardware={}, profile=host["profile"], verification="not_run")
+    report = dict(chosen, selected=selected, exit_code=code)
+    if docker is not None:
+        report.update(host=host, docker=docker)
+    if args.json:
+        print(json.dumps(report, indent=2))
+    else:
+        if not args.docker:
+            show("Host", host)
+        if docker:
+            print("Docker:", docker.get("provider", ""), docker.get("version", ""),
+                  docker["status"], docker["hint"], "CPUs:", docker.get("cpus"),
+                  "engine GiB:", docker.get("memory_gib"))
+            if docker.get("report"):
+                show("Container", docker["report"])
+        print("Selected:", selected, "| Exit:", code, "| Environment only. No proofs ran.")
+    return code
+
+
+def show(label, report):
+    print(label, " ".join(f"{k}={round(v, 2) if isinstance(v, float) else v}"
+                          for k, v in report["hardware"].items()))
+    for c in report["checks"]:
+        print(f'{c["status"]:12} {c["name"]} {c["hint"]}'.rstrip(),
+              "" if c["required"] else "(informational)")
+
+
+BUILD_SCRIPT = """
+set -euo pipefail
+mkdir work
+cd work
+tar -xf -
+grep -qw avx2 /proc/cpuinfo || { echo 'AVX2 unavailable in guest' >&2; exit 1; }
+export CARGO_BUILD_JOBS=$JOBS
+cores=$(python3 -c 'import os
+print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(os.environ["JOBS"])])))')
+trap 'if test -r /sys/fs/cgroup/memory.peak; then echo "Peak bytes: $(cat /sys/fs/cgroup/memory.peak)"; fi' EXIT
+cd rattle
+taskset -c "$cores" bash bootstrap.sh
+test -x build/rattle
+"""
+
+
+def setup(root):
+    recipe = root / "Dockerfile"
+    if not recipe.is_file():
+        print("Run setup from the Rattle Relay checkout.", file=sys.stderr)
+        return 1
+    with recipe.open("rb") as source:
+        return subprocess.call(["docker", "build", "--platform=linux/amd64", "-t", IMAGE, "-"],
+                               stdin=source)
+
+
+def build(root, jobs, memory):
+    rev = output("git", "-C", str(root), "rev-parse", "--verify", "HEAD")
+    if not rev or output("git", "-C", str(root), "status", "--porcelain", "-uno") != "":
+        print("Use a clean Git checkout. Only committed files are built.", file=sys.stderr)
+        return 1
+    if not output("docker", "image", "inspect", "--format", "{{.Id}}", IMAGE):
+        print("Run rrelay setup --source first.", file=sys.stderr)
+        return 1
+    cmd = ["docker", "create", "--pull=never", "--platform=linux/amd64",
+           "--cap-drop=ALL", "--security-opt=no-new-privileges", "-i",
+           "--cpus", str(jobs), "-e", f"JOBS={jobs}"]
+    if memory:
+        cmd.extend(["--memory", f"{memory}g"])
+    cid = output(*cmd, IMAGE, "bash", "-c", BUILD_SCRIPT, timeout=30)
+    if not cid or not re.fullmatch("[0-9a-f]{64}", cid):
+        print("Docker could not create the build. Check engine resources.", file=sys.stderr)
+        return 1
+    print(f"Building {rev} in {cid} with {jobs} jobs. No host files are written.", flush=True)
+    started = time.monotonic()
+    with subprocess.Popen(["git", "-C", str(root), "archive", "--format=tar", rev],
+                          stdout=subprocess.PIPE) as archive:
+        rc = subprocess.call(["docker", "start", "-ai", cid], stdin=archive.stdout)
+        archive.stdout.close()
+        archive_rc = archive.wait()
+    state = output("docker", "inspect", "--format",
+                   "{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}", cid)
+    print(f"Elapsed seconds: {time.monotonic()-started:.1f}. State, exit, OOM: {state}")
+    print(f"Inspect with docker logs {cid}. Remove when finished with docker rm {cid}.")
+    if rc or archive_rc or state != "exited|0|false":
+        return 1
+    print(f"Compiler in {cid}:/home/relaydev/work/rattle/build/rattle. No proof verdict.")
+    return 0
+
+
+def positive(value):
+    if not value.isdecimal() or int(value) < 1:
+        raise argparse.ArgumentTypeError("Use a positive integer.")
+    return int(value)
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="rrelay")
-    parser.add_argument("--version", action="version", version="rrelay 0.1.0.dev0")
-    doctor = parser.add_subparsers(required=True).add_parser(
-        "doctor", help="Inspect source checkout and host prerequisites")
+    parser.add_argument("--version", action="version", version="rrelay 0.1.0.dev1")
+    commands = parser.add_subparsers(required=True, dest="command")
+    doctor = commands.add_parser("doctor", help="Check the host or a local development image")
+    scope = doctor.add_mutually_exclusive_group()
+    scope.add_argument("--host", action="store_true", help="Do not contact Docker")
+    scope.add_argument("--docker", action="store_true", help="Require the Docker environment")
     doctor.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
-    doctor.add_argument("--suite", action="store_true", help="Check full test prerequisites")
-    doctor.add_argument("--json", action="store_true", help="Print a JSON report")
+    doctor.add_argument("--suite", action="store_true", help="Require full suite prerequisites")
+    doctor.add_argument("--json", action="store_true")
+    prepare = commands.add_parser("setup", help="Build the local development image")
+    prepare.add_argument("--source", action="store_true", help="Build the source development image")
+    compile_cmd = commands.add_parser("build", help="Bootstrap a clean Git revision in Docker")
+    compile_cmd.add_argument("--docker", action="store_true", required=True)
+    compile_cmd.add_argument("--jobs", type=positive, default=1)
+    compile_cmd.add_argument("--memory-gib", type=positive, help="Optional per-container RAM cap")
     args = parser.parse_args(argv)
-    report = diagnose(args.root, args.suite)
-    if args.json:
-        print(json.dumps(report, indent=2))
-    else:
-        for c in report["checks"]:
-            print(f'{c["status"]:7} {c["name"]} {c["hint"]}'.rstrip())
-        print("Compiler executable present:", report["compiler_present"])
-        print("Environment checks only. No proofs ran. See rattle/README.md.")
-    return 0 if report["checks_passed"] else 1
+    try:
+        if args.command == "doctor":
+            return inspect(args)
+        if args.command == "setup":
+            return setup(Path.cwd())
+        return build(Path.cwd(), args.jobs, args.memory_gib)
+    except OSError as error:
+        print(f"Check Docker, Git and file access: {error}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
