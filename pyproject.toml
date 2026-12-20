@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rattle-relay"
+version = "0.1.0.dev0"
+description = "Environment diagnostics for Rattle Relay"
+requires-python = ">=3.10"
+
+[project.scripts]
+rrelay = "rrelay:main"
+
+[tool.setuptools]
+py-modules = ["rrelay"]
