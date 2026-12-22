@@ -26,6 +26,7 @@ class DoctorTests(unittest.TestCase):
                               ("shutil.which", "/bin/tool"),
                               ("read", "flags : avx2\nMemTotal: 33554432 kB")]:
             self.mock(target, value)
+        self.mock("checkout_eol", None)
         self.disk = self.mock("shutil.disk_usage", None)
         self.disk.return_value = unittest.mock.Mock(free=20 * rrelay.GIB)
 
@@ -113,6 +114,149 @@ class DoctorTests(unittest.TestCase):
             code = rrelay.main(["doctor", "--root", str(self.root), "--json", *args])
         return code, json.loads(stream.getvalue())
 
+    def test_mac_swap_usage_and_pressure(self):
+        self.mock("platform.system", "Darwin")
+        self.mock("output", None).side_effect = lambda *args: {
+            "vm.swapusage": "total = 25.00G  used = 24370.50M  free = 1229.50M  (encrypted)",
+            "kern.memorystatus_vm_pressure_level": "2",
+        }.get(args[-1])
+        report = rrelay.diagnose(self.root)
+        h = report["hardware"]
+        self.assertEqual(h["swap_gib"], 25)
+        self.assertEqual(h["swap_used_gib"], 24370.5 / 1024)
+        self.assertEqual(h["swap_free_gib"], 1229.5 / 1024)
+        self.assertEqual(h["memory_pressure_level"], 2)
+        check = next(c for c in report["checks"] if c["name"] == "memory_pressure")
+        self.assertEqual((check["status"], check["required"]), ("warning", False))
+
+    def test_mac_missing_swap_data_is_unknown(self):
+        self.mock("output", None)
+        h = rrelay.mac()
+        for field in ("swap_gib", "swap_used_gib", "swap_free_gib", "memory_pressure_level"):
+            self.assertIsNone(h[field])
+
+    def test_mac_paging_sample_uses_reported_page_size(self):
+        self.mock("platform.system", "Darwin")
+        samples = iter(["Swapins: 25.\nSwapouts: 100.", "Swapins: 27.\nSwapouts: 105."])
+        def output(*args):
+            if args[0] == "vm_stat":
+                return "Mach Virtual Memory Statistics: (page size of 16384 bytes)\n" + next(samples)
+            return None
+        self.mock("output", None).side_effect = output
+        with patch("rrelay.time") as clock:
+            clock.monotonic.side_effect = [10.0, 13.125]
+            code, report = self.auto("--host", "--sample-seconds", "3")
+        clock.sleep.assert_called_once_with(3)
+        self.assertEqual(report["hardware"]["swap_sample_seconds"], 3.125)
+        self.assertEqual(code, 1)
+        self.assertEqual(report["hardware"]["swap_in_bytes"], 32768)
+        self.assertEqual(report["hardware"]["swap_out_bytes"], 81920)
+        self.assertEqual(report["verification"], "not_run")
+
+    def mock_paging_clock(self):
+        # Leave the shared time module intact for subprocess timeout handling.
+        self.mock("time", None).monotonic.return_value = 0.0
+
+    def test_linux_paging_report_is_host_only(self):
+        guest = rrelay.diagnose(self.root)
+        self.mock("container", dict(provider="Colima", status="pass", report=guest))
+        samples = iter(["pswpin 5\npswpout 10", "pswpin 5\npswpout 12"])
+        self.mock("read", "").side_effect = lambda path: (next(samples) if path == "/proc/vmstat"
+            else "flags : avx2\nMemTotal: 33554432 kB")
+        self.mock_paging_clock()
+        with patch("rrelay.os.sysconf", return_value=4096, create=True):
+            code, report = self.auto("--docker", "--sample-seconds", "1")
+        self.assertEqual(code, 0)
+        self.assertNotIn("swap_out_bytes", report["hardware"])
+        self.assertEqual(report["host"]["hardware"]["swap_in_bytes"], 0)
+        self.assertEqual(report["host"]["hardware"]["swap_out_bytes"], 8192)
+
+    def test_unavailable_or_reset_paging_counters(self):
+        self.mock_paging_clock()
+        for end in (None, (1, 1), (5, 2)):
+            with self.subTest(end=end), patch(
+                    "rrelay.paging_counters", side_effect=[(2, 3), end]):
+                code, report = self.auto("--host", "--sample-seconds", "1")
+                self.assertEqual(code, 0)
+                self.assertIsNone(report["hardware"]["swap_out_bytes"])
+                self.assertIsNone(report["hardware"]["swap_in_bytes"])
+
+    def test_paging_status_does_not_change_environment_verdict(self):
+        self.mock_paging_clock()
+        for after, status in [((1, 0), "pass"), ((1, 1), "warning"), (None, "unknown")]:
+            with self.subTest(after=after), patch(
+                    "rrelay.paging_counters", side_effect=[(0, 0), after]):
+                code, checks = self.run_json("--sample-seconds", "1")
+                self.assertEqual((code, checks["swap_activity"]), (0, status))
+
+    def test_bounded_sample_duration(self):
+        for value in ("0", "-1", "301", "1.2"):
+            with self.subTest(value=value), patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit) as ex:
+                rrelay.main(["doctor", "--host", "--sample-seconds", value])
+            self.assertEqual(ex.exception.code, 2)
+
+    def test_default_doctor_skips_paging_sample(self):
+        with patch("rrelay.sample_paging") as sample:
+            _, report = self.auto("--host")
+        sample.assert_not_called()
+        self.assertNotIn("swap_out_bytes", report["hardware"])
+
+    def guest_tools(self, **overrides):
+        tools = {"bash": "GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)",
+                 "realpath": "realpath (GNU coreutils) 9.1",
+                 "rustup show": "nightly-2026-08-15-x86_64-unknown-linux-gnu (default)",
+                 "rustup target": "x86_64-unknown-linux-gnu\nx86_64-unknown-linux-musl",
+                 "rustc": "rustc 1.99.0-nightly (abcdef 2026-08-14)",
+                 "cargo": "cargo 1.99.0-nightly (abcdef 2026-08-11)", "gcc": "12.2.0"}
+        tools.update(overrides)
+        def probe(*args, timeout):
+            self.assertEqual(timeout, 3)
+            return tools[" ".join(args[:2]) if args[0] == "rustup" else args[0]]
+        with patch.dict(os.environ, RRELAY_GUEST_CHECK="1"), patch(
+                "rrelay.output", side_effect=probe), patch(
+                "rrelay.rust_channel", return_value="nightly-2026-08-15"):
+            report = rrelay.diagnose(Path("/src"))
+        return report["toolchain"], {c["name"]: c["status"] for c in report["checks"]}
+
+    def test_guest_toolchain_versions(self):
+        versions, checks = self.guest_tools()
+        self.assertEqual(versions["rust_channel"], "nightly-2026-08-15")
+        self.assertEqual(versions["gcc"], "12.2.0")
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target",
+                    "rustc_version", "cargo_version", "gcc_version"):
+            self.assertEqual(checks[key], "pass", key)
+
+    def test_guest_incompatible_versions(self):
+        _, checks = self.guest_tools(bash="GNU bash, version 4.3.0",
+            realpath="realpath (GNU coreutils) 8.30",
+            **{"rustup show": "nightly-2026-08-14-x86_64-unknown-linux-gnu (default)",
+               "rustup target": "x86_64-unknown-linux-gnu"})
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target"):
+            self.assertEqual(checks[key], "unsupported", key)
+
+    def test_guest_unknown_versions(self):
+        _, checks = self.guest_tools(bash=None, realpath="unrecognized version 9.9",
+            gcc="", rustc="error", cargo=None, **{"rustup show": None, "rustup target": None})
+        for key in ("bash_version", "coreutils_version", "rust_channel", "musl_target",
+                    "rustc_version", "cargo_version", "gcc_version"):
+            self.assertEqual(checks[key], "unknown", key)
+
+    def test_guest_pin_is_read_from_checkout(self):
+        pin = self.root / "antt/rust-toolchain.toml"
+        with patch("rrelay.read", side_effect=lambda path: Path(path).read_text()):
+            for content in ("", "bad toml", "[toolchain]\nchannel = 1",
+                            '[toolchain]\nchannel = "nightly"'):
+                pin.write_text(content)
+                self.assertIsNone(rrelay.rust_channel(self.root))
+            pin.write_text('[toolchain]\nchannel = "nightly-2026-08-15"')
+            expected = "nightly-2026-08-15" if sys.version_info >= (3, 11) else None
+            self.assertEqual(rrelay.rust_channel(self.root), expected)
+
+    def test_host_does_not_execute_guest_tools(self):
+        with patch("rrelay.guest_toolchain") as probe:
+            self.run_json()
+        probe.assert_not_called()
+
     def test_supported_guest_wins(self):
         guest = rrelay.diagnose(self.root)
         self.mock("platform.system", "Darwin")
@@ -178,7 +322,6 @@ class DoctorTests(unittest.TestCase):
     def test_bad_probe(self):
         self.mock("engine", {"status": "pass"})
         self.mock("output", "sha256:example")
-        self.mock("checkout_eol", None)
         self.mock("subprocess.run", unittest.mock.Mock(returncode=0, stdout="{}"))
         self.assertEqual(self.auto("--docker")[0], 3)
 
@@ -189,13 +332,14 @@ class DoctorTests(unittest.TestCase):
     def test_build_limits_and_oom(self):
         out = self.mock("output", None)
         out.side_effect = ["123", "", "image", "a"*64, "exited|137|true"]
-        self.mock("checkout_eol", None)
         self.mock("storage_preflight", 0)
         self.mock("subprocess.check_output", b"manifest")
         with patch("rrelay.stream_source", return_value=137):
             with redirect_stdout(io.StringIO()):
                 self.assertEqual(rrelay.build(self.root, 2, 18), 1)
         cmd = out.call_args_list[3].args
+        self.assertIn(f"RESERVE_BYTES={5*rrelay.GIB}", cmd)
+        self.assertIn(f"BOOTSTRAP_MONITOR={rrelay.BOOTSTRAP_RUNNER}", cmd)
         self.assertIn("18g", cmd)
         self.assertIn("JOBS=2", cmd)
         self.assertEqual(cmd[cmd.index("--cpus")+1], "2")
@@ -233,13 +377,86 @@ class DoctorTests(unittest.TestCase):
         out = self.mock("output", None)
         out.side_effect = ["rev", "", "image", f"[{35*rrelay.GIB}, 900000]", "c"*64]
         self.mock("subprocess.check_output", b"manifest")
-        self.mock("checkout_eol", None)
         self.mock("stream_source", 0)
         with redirect_stdout(io.StringIO()):
             self.assertEqual(rrelay.build(self.root, 1, None, True), 0)
         self.assertIn("CHECK_ONLY=1", out.call_args.args)
+        self.assertFalse(any(arg.startswith("BOOTSTRAP_MONITOR=") for arg in out.call_args.args))
         self.assertIn("--rm", out.call_args.args)
         self.assertIn("--network=none", out.call_args.args)
+
+
+@unittest.skipIf(os.name == "nt", "The build monitor runs in a Linux container")
+class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cwd = Path(tmp.name)
+
+    def run_monitor(self, script, setup=""):
+        command = [sys.executable, "-I", "-c", rrelay.BOOTSTRAP_MONITOR + "\n" + setup +
+                   "\nraise SystemExit(monitor(command, reserve, interval=0.05))"]
+        command.extend(["1", sys.executable, "-c", script])
+        return subprocess.run(command, cwd=self.cwd, capture_output=True, text=True, timeout=10)
+
+    def test_exit_code_and_missing_metrics(self):
+        result = self.run_monitor("print('Stage 0'); raise SystemExit(17)",
+                                  "cgroup = Path('missing')")
+        self.assertEqual(result.returncode, 17, result.stderr)
+        self.assertIn("Stage 0", result.stdout)
+        samples = [json.loads(line) for line in result.stderr.splitlines()]
+        self.assertGreaterEqual(len(samples), 2)
+        self.assertIsNone(samples[-1]["memory_peak_bytes"])
+        self.assertIsNone(samples[-1]["cpu_usage_usec"])
+        self.assertIsNone(samples[-1]["oom_kill"])
+        self.assertGreater(samples[-1]["free_bytes"], 0)
+
+    def test_no_start_when_storage_unavailable(self):
+        for probe in ["raise OSError('probe failed')", "return reserve - 1, 100", "return reserve, 0"]:
+            with self.subTest(probe=probe):
+                result = self.run_monitor("open('started', 'w').close()", "def storage(): " + probe)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("storage", result.stderr)
+                self.assertFalse((self.cwd / "started").exists())
+
+    def test_storage_drops_during_build(self):
+        result = self.run_monitor(
+            "import time; open('started', 'w').close(); time.sleep(5); open('finished', 'w').close()",
+            "def storage(): return (reserve - int(Path('started').exists()), 100)")
+        self.assertTrue((self.cwd / "started").exists())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("storage", result.stderr)
+        self.assertFalse((self.cwd / "finished").exists())
+
+    def test_final_sample_and_cgroup_counters(self):
+        for name, value in [("memory.current", "0"), ("memory.peak", "123"),
+                            ("memory.swap.current", "4"), ("cpu.stat", "usage_usec 999\n"),
+                            ("memory.events", "oom 0\noom_kill 0\n")]:
+            (self.cwd / name).write_text(value)
+        result = self.run_monitor("pass", "cgroup = Path('.')")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        last = json.loads(result.stderr.splitlines()[-1])
+        self.assertEqual([last[key] for key in ("memory_bytes", "memory_peak_bytes",
+                          "swap_bytes", "cpu_usage_usec", "oom_kill")], [0, 123, 4, 999, 0])
+
+    def test_success_requires_executable_compiler(self):
+        cmd = [sys.executable, "-I", "-c", rrelay.BOOTSTRAP_RUNNER, "1",
+               sys.executable, "-c", "pass"]
+        binary = self.cwd / "build/rattle"
+        binary.parent.mkdir()
+        binary.touch(mode=0o600)
+        result = subprocess.run(cmd, cwd=self.cwd, capture_output=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(b"no executable compiler", result.stderr)
+        binary.chmod(0o700)
+        result = subprocess.run(cmd, cwd=self.cwd, capture_output=True, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_oom_kill_cannot_report_success(self):
+        result = self.run_monitor("open('memory.events','w').write('oom_kill 1')",
+                                  "cgroup = Path('.')")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("OOM", result.stderr)
 
 
 @unittest.skipIf(os.name == "nt", "Linux container integration requires POSIX tar and Bash")

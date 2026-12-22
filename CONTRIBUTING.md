@@ -11,6 +11,8 @@ python3 rrelay.py doctor --host
 python3 -m unittest -v test_rrelay
 ```
 
+On Linux with Bash and GNU coreutils, run `python3 -m unittest -v test_bazel_runner` to check the Bazel test runner without building the compiler. Small harnesses record the IDs they execute. The tests cover lists with and without a final newline, including a failing last test. See [the upstream report](https://github.com/anthropics/rattle/pull/299).
+
 To install the command in an isolated environment on Linux or macOS, run
 
 ```sh
@@ -23,7 +25,7 @@ rrelay doctor --suite
 
 Use `--root PATH` to inspect another checkout. On Windows use `py -3 -m venv .venv` and `.venv\Scripts\Activate.ps1` in PowerShell. The CLI supports host and Linux guest diagnostics. Run `rrelay doctor --host` to avoid Docker. Plain doctor can start a short-lived container from the existing local development image if host checks fail. See [Docker setup, status codes and limited builds](DOCKER.md).
 
-Exit 0 means required checks passed, 1 means a blocker, 2 means incorrect arguments and 3 means incomplete evidence or a resource warning. The CLI checks executable presence, not proof correctness, tool versions or network access. Read [SECURITY.md](SECURITY.md) before builds and the [source guide](rattle/README.md) for toolchain requirements.
+Exit 0 means required checks passed, 1 means a blocker, 2 means incorrect arguments and 3 means incomplete evidence or a resource warning. Host checks use executable presence. The isolated Docker probe also checks selected toolchain versions. Neither tests network access or proof correctness. Read [SECURITY.md](SECURITY.md) before builds and the [source guide](rattle/README.md) for toolchain requirements.
 
 ## Choose a contribution
 

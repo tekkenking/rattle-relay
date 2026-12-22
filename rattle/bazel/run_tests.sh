@@ -38,7 +38,8 @@ errors=$(mktemp)
 trap 'rm "$errors"' EXIT
 
 passed=0 failed=0
-while read -r id name expected text; do
+# read still fills the fields when the last record has no newline.
+while read -r id name expected text || [[ -n $id ]]; do
   if [ "$expected" = ignored ]; then
     echo "ignored $name"
     continue

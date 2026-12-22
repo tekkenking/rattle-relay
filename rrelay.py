@@ -80,13 +80,58 @@ def mac():
     arm = sysctl("hw.optional.arm64") == "1" or platform.machine() == "arm64"
     flag = sysctl("hw.optional.avx2_0")
     features = sysctl("machdep.cpu.leaf7_features") or ""
-    swap = re.search(r"total\s*=\s*([\d.]+)([KMGT])", sysctl("vm.swapusage") or "")
+    usage = sysctl("vm.swapusage") or ""
+    swap = {key: float(value) * 1024 ** ("KMGT".index(unit) - 2)
+            for key, value, unit in re.findall(
+                r"\b(total|used|free)\s*=\s*(\d+(?:\.\d+)?)([KMGT])\b", usage)}
     return dict(arch="arm64" if arm else platform.machine(), apple_silicon=arm,
                 cpus=number(sysctl("hw.logicalcpu")) or os.cpu_count(),
                 physical_gib=gib(number(sysctl("hw.memsize"))),
-                swap_gib=float(swap[1]) * 1024 ** ("KMGT".index(swap[2])-2) if swap else None,
+                swap_gib=swap.get("total"), swap_used_gib=swap.get("used"),
+                swap_free_gib=swap.get("free"),
+                memory_pressure_level=number(sysctl("kern.memorystatus_vm_pressure_level")),
                 avx2=False if arm else (flag == "1" if flag in ("0", "1") else
                                          ("AVX2" in features.upper() if features else None)))
+
+
+def paging_counters():
+    """Cumulative swap bytes in and out on the local machine, never the Docker guest."""
+    system = platform.system()
+    if system == "Darwin":
+        raw = output("vm_stat") or ""
+        size = re.search(r"page size of (\d+) bytes", raw)
+        if not size:
+            return None
+        page = int(size[1])
+        values = re.findall(r"^Swap(ins|outs):\s+(\d+)\.?$", raw, re.M)
+        keys = ("ins", "outs")
+    elif system == "Linux":
+        try:
+            page = os.sysconf("SC_PAGE_SIZE")
+        except (OSError, ValueError, AttributeError):
+            return None
+        values = re.findall(r"^(pswpin|pswpout) +(\d+)$", read("/proc/vmstat"), re.M)
+        keys = ("pswpin", "pswpout")
+    else:
+        return None
+    counters = dict(values)
+    if page <= 0 or not all(key in counters for key in keys):
+        return None
+    return tuple(int(counters[key]) * page for key in keys)
+
+
+def sample_paging(seconds):
+    sample = dict(swap_sample_seconds=None, swap_in_bytes=None, swap_out_bytes=None)
+    before = paging_counters()
+    if before is None:
+        return sample
+    started = time.monotonic()
+    time.sleep(seconds)
+    after = paging_counters()
+    if after is not None and all(b >= a for a, b in zip(before, after)):
+        sample.update(swap_sample_seconds=round(time.monotonic() - started, 3),
+                      swap_in_bytes=after[0] - before[0], swap_out_bytes=after[1] - before[1])
+    return sample
 
 
 def windows():
@@ -259,8 +304,54 @@ def stream_source(root, rev, manifest, cid):
         return rc or client.wait()
 
 
-def diagnose(root, suite=False):
-    data = hardware(Path.cwd() if os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src") else root)
+def rust_channel(root):
+    # The pinned Docker image includes Python 3.12. Host-only doctor still supports 3.10.
+    try:
+        import tomllib
+        config = tomllib.loads(read(root / "antt/rust-toolchain.toml"))
+        channel = config["toolchain"]["channel"]
+    except (ImportError, ValueError, TypeError, KeyError):
+        return None
+    return channel if isinstance(channel, str) and re.fullmatch(r"nightly-\d{4}-\d{2}-\d{2}", channel) else None
+
+
+def guest_toolchain(root, check):
+    """Probe the local image offline, from its own working directory."""
+    info = {}
+    hint = "Check the checkout pin and rebuild the development image with rrelay setup --source."
+
+    def version(name, command, pattern, minimum=None):
+        raw = output(*command, timeout=3)
+        match = re.match(pattern, raw or "")
+        info[name] = match[1] if match else None
+        ok = None
+        if match:
+            ok = minimum is None or tuple(map(int, match[1].split(".")[:2])) >= minimum
+        check(name + "_version", ok, hint, "unsupported")
+
+    version("bash", ["bash", "--version"], r"GNU bash, version (\d+\.\d+(?:\.\d+)?)", (4, 4))
+    version("coreutils", ["realpath", "--version"], r"realpath \(GNU coreutils\) (\d+\.\d+)", (8, 31))
+    version("gcc", ["gcc", "-dumpfullversion"], r"(\d+\.\d+(?:\.\d+)?)$")
+    for tool in ("rustc", "cargo"):
+        version(tool, [tool, "--version"], tool + r" (\d+\.\d+\.\d+[^\s]*)")
+
+    pin = rust_channel(root)
+    active = output("rustup", "show", "active-toolchain", timeout=3)
+    selected = active.split()[0] if active else None
+    info.update(rust_channel=pin, active_toolchain=selected)
+    expected = f"{pin}-x86_64-unknown-linux-gnu"
+    check("rust_channel", selected == expected if pin and selected else None, hint, "unsupported")
+    targets = output("rustup", "target", "list", "--installed", timeout=3)
+    info["rust_targets"] = targets.splitlines() if targets else None
+    check("musl_target", "x86_64-unknown-linux-musl" in targets.splitlines() if targets else None,
+          hint, "unsupported")
+    return info
+
+
+def diagnose(root, suite=False, sample_seconds=None):
+    sample = sample_paging(sample_seconds) if sample_seconds else None
+    guest = os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src")
+    data = hardware(Path.cwd() if guest else root)
     checks = []
 
     def check(name, ok, hint, failure="missing", required=True):
@@ -278,12 +369,12 @@ def diagnose(root, suite=False):
                        ("bash", "Install Bash 4.4 or later."), ("rustup", "Install rustup."),
                        ("cargo", "Install Cargo with rustup."), ("rustc", "Install the pinned Rust toolchain.")]:
         check(tool, bool(shutil.which(tool)), hint)
+    toolchain = guest_toolchain(root, check) if guest else None
     ram = data.get("memory_gib")
     check("memory", None if ram is None else ram >= 32,
           "Below or unable to confirm the 32 GiB recommendation. Measure a limited build first.",
           "warning" if ram is not None and ram >= 16 and not suite else "insufficient")
     disk = data["disk_gib"]
-    guest = os.environ.get("RRELAY_GUEST_CHECK") == "1" and root == Path("/src")
     data["disk_scope"] = "docker" if guest else "checkout"
     minimum_disk = 100 if suite else BUILD_GIB if guest else SOURCE_GIB
     check("disk", None if disk is None else disk >= minimum_disk,
@@ -299,6 +390,16 @@ def diagnose(root, suite=False):
             check("shell_checkout", not eol["working_crlf"],
                   "CRLF checkout. Use a separate clean checkout for native scripts. Docker validates HEAD.",
                   "warning", False)
+    if data["os"] == "Darwin":
+        pressure = data.get("memory_pressure_level")
+        check("memory_pressure", None if pressure is None else pressure == 1,
+              "Check macOS memory pressure in Activity Monitor before a long build.", "warning", False)
+    if sample is not None:
+        data.update(sample)
+        written = data["swap_out_bytes"]
+        check("swap_activity", None if written is None else written == 0,
+              "Host swap writes observed. Check sustained paging before starting a build."
+              if written else "Host paging counters unavailable or reset.", "warning", False)
     swap = data.get("swap_gib")
     check("swap", None if swap is None else swap > 0,
           "Check swap and monitor memory pressure during bootstrap.", "warning", False)
@@ -308,7 +409,7 @@ def diagnose(root, suite=False):
     check("antt", checker, "Build AnTT or run the bootstrap. Presence does not validate proofs.",
           required=suite)
     ready = all(not c["required"] or c["status"] == "pass" for c in checks)
-    return dict(profile="suite" if suite else "source", checks=checks, hardware=data,
+    return dict(profile="suite" if suite else "source", checks=checks, hardware=data, toolchain=toolchain,
                 compiler_present=compiler, checker_present=checker, verification="not_run",
                 checks_passed=ready)
 
@@ -377,7 +478,7 @@ def verdict(report):
 
 
 def inspect(args):
-    host = diagnose(args.root, args.suite)
+    host = diagnose(args.root, args.suite, args.sample_seconds)
     docker = None
     chosen, selected, code = host, "host", verdict(host)
     if args.docker or (not args.host and code and host["checks"][0]["status"] == "pass"):
@@ -400,6 +501,14 @@ def inspect(args):
     else:
         if not args.docker:
             show("Host", host)
+        elif args.sample_seconds:
+            h = host["hardware"]
+            print("Host paging:", " ".join(f"{k}={h[k]}" for k in
+                  ("swap_sample_seconds", "swap_in_bytes", "swap_out_bytes", "memory_pressure_level")
+                  if k in h))
+            for check in host["checks"]:
+                if check["name"] in ("swap_activity", "memory_pressure") and check["hint"]:
+                    print(check["status"], check["hint"])
         if docker:
             print("Docker:", docker.get("provider", ""), docker.get("version", ""),
                   docker["status"], docker["hint"], "CPUs:", docker.get("cpus"),
@@ -413,9 +522,99 @@ def inspect(args):
 def show(label, report):
     print(label, " ".join(f"{k}={round(v, 2) if isinstance(v, float) else v}"
                           for k, v in report["hardware"].items()))
+    if report.get("toolchain"):
+        print("Toolchain", " ".join(f"{k}={v}" for k, v in report["toolchain"].items()))
     for c in report["checks"]:
         print(f'{c["status"]:12} {c["name"]} {c["hint"]}'.rstrip(),
               "" if c["required"] else "(informational)")
+
+
+# Run inside the isolated container so monitoring survives a detached Docker client.
+# The command and its children have their own process group. No Docker socket is mounted.
+BOOTSTRAP_MONITOR = r"""
+import json, os, signal, subprocess, sys, time
+from pathlib import Path
+
+cgroup = Path("/sys/fs/cgroup")
+reserve = int(sys.argv[1])
+command = sys.argv[2:]
+
+def counter(name, key=None):
+    try:
+        text = (cgroup / name).read_text()
+        if key:
+            text = dict(line.split() for line in text.splitlines())[key]
+        return int(text)
+    except (OSError, KeyError, ValueError):
+        return None
+
+def storage():
+    fs = os.statvfs(".")
+    return fs.f_bavail * fs.f_frsize, fs.f_favail if fs.f_files else None
+
+def monitor(command, reserve, interval=5):
+    start = time.monotonic()
+    next_report = start
+    child = None
+    try:
+        while True:
+            now = time.monotonic()
+            try:
+                free, inodes = storage()
+            except OSError as error:
+                sys.exit(f"Bootstrap storage unknown: {error}")
+            killed = counter("memory.events", "oom_kill")
+            low = free < reserve or (inodes is not None and inodes < 1)
+            done = child is not None and child.poll() is not None
+            if now >= next_report or low or killed or done:
+                print(json.dumps(dict(
+                    event="bootstrap_resources", elapsed_s=round(now - start, 2),
+                    free_bytes=free, free_inodes=inodes,
+                    memory_bytes=counter("memory.current"),
+                    memory_peak_bytes=counter("memory.peak"),
+                    swap_bytes=counter("memory.swap.current"),
+                    cpu_usage_usec=counter("cpu.stat", "usage_usec"), oom_kill=killed,
+                )), file=sys.stderr, flush=True)
+                next_report = now + 60
+            if low:
+                sys.exit(f"Insufficient bootstrap storage: reserve {reserve} bytes and one free inode.")
+            if killed:
+                sys.exit("Bootstrap cgroup recorded an OOM kill.")
+            if done:
+                return child.returncode if child.returncode >= 0 else 128 - child.returncode
+            if child is None:
+                child = subprocess.Popen(command, start_new_session=True)
+            try:
+                child.wait(timeout=interval)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        if child is not None and child.poll() is None:
+            try:
+                os.killpg(child.pid, signal.SIGTERM)
+                try:
+                    child.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    os.killpg(child.pid, signal.SIGKILL)
+                    child.wait()
+            except ProcessLookupError:
+                pass
+
+def stop(signum, frame):
+    sys.exit(128 + signum)
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+"""
+
+
+BOOTSTRAP_RUNNER = BOOTSTRAP_MONITOR + """
+result = monitor(command, reserve)
+if result:
+    sys.exit(result)
+if not Path("build/rattle").is_file() or not os.access("build/rattle", os.X_OK):
+    sys.exit("Bootstrap produced no executable compiler.")
+"""
 
 
 BUILD_SCRIPT = """
@@ -428,10 +627,8 @@ grep -qw avx2 /proc/cpuinfo || { echo 'AVX2 unavailable in guest' >&2; exit 1; }
 export CARGO_BUILD_JOBS=$JOBS
 cores=$(python3 -c 'import os
 print(",".join(map(str, sorted(os.sched_getaffinity(0))[:int(os.environ["JOBS"])])))')
-trap 'if test -r /sys/fs/cgroup/memory.peak; then echo "Peak bytes: $(cat /sys/fs/cgroup/memory.peak)"; fi' EXIT
 cd rattle
-taskset -c "$cores" bash bootstrap.sh
-test -x build/rattle
+exec python3 -I -c "$BOOTSTRAP_MONITOR" "$RESERVE_BYTES" taskset -c "$cores" bash bootstrap.sh
 """
 
 
@@ -477,11 +674,13 @@ def build(root, jobs, memory, check_only=False):
                 "-e", f"CHECK_ONLY={int(check_only)}"])
     if check_only:
         cmd.extend(["--rm", "--network=none"])
+    else:
+        cmd.extend(["-e", f"BOOTSTRAP_MONITOR={BOOTSTRAP_RUNNER}", "-e", f"RESERVE_BYTES={RESERVE_GIB * GIB}"])
     cid = output(*cmd, image, "bash", "-c", BUILD_SCRIPT, timeout=30)
     if not cid or not re.fullmatch("[0-9a-f]{64}", cid):
         print("Docker could not create the build. Check engine resources.", file=sys.stderr)
         return 1
-    print(f"Building {rev} in {cid} with {jobs} jobs. No host files are written.", flush=True)
+    print(f"Building {rev} in {cid} with {jobs} jobs. Image: {image}. No host files are written.", flush=True)
     started = time.monotonic()
     rc = stream_source(root, rev, manifest, cid)
     if check_only:
@@ -513,6 +712,8 @@ def main(argv=None):
     doctor.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root")
     doctor.add_argument("--suite", action="store_true", help="Require full suite prerequisites")
     doctor.add_argument("--json", action="store_true")
+    doctor.add_argument("--sample-seconds", type=positive, metavar="N",
+                        help="Sample local macOS or Linux swap activity for N seconds (1–300)")
     prepare = commands.add_parser("setup", help="Build the local development image")
     prepare.add_argument("--source", action="store_true", help="Build the source development image")
     compile_cmd = commands.add_parser("build", help="Bootstrap a clean Git revision in Docker")
@@ -522,6 +723,8 @@ def main(argv=None):
     compile_cmd.add_argument("--jobs", type=positive, default=1)
     compile_cmd.add_argument("--memory-gib", type=positive, help="Optional per-container RAM cap")
     args = parser.parse_args(argv)
+    if args.command == "doctor" and args.sample_seconds and args.sample_seconds > 300:
+        doctor.error("--sample-seconds must be between 1 and 300")
     try:
         if args.command == "doctor":
             return inspect(args)
