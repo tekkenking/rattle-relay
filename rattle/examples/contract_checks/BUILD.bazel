@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+load("//bazel:logic.bzl", "logic_test")
+
+logic_test(
+    name = "contract_checks_test",
+    size = "large",
+    compiler = "//bazel:rattle",
+    data = [
+        "Lib.antt",
+        "debit.rt",
+        "eight.rt",
+        "seven.rt",
+    ],
+    program = "check.sh",
+)

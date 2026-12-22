@@ -1,0 +1,20 @@
+#![targets("x86_64-linux")]
+
+#[total]
+fn debit(balance: u8, amount: u8) -> u8
+    ensures { result ≡ cond (ltb balance amount) balance (balance - amount) }
+{
+    if balance < amount {
+        balance
+    } else {
+        balance - amount
+    }
+}
+
+#[total]
+fn main() -> u8
+    ensures { result ≡ 70 }
+{
+    let after = debit(100, 30);
+    debit(after, 80)
+}

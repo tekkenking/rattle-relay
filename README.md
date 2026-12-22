@@ -22,7 +22,7 @@ For a local Linux engine, see the [Docker setup and resource guide](DOCKER.md). 
 
 ## What we’re working on
 
-We’re starting with a clean x86-64 Linux build and a pair of small examples. One should pass. The other should fail for a specific broken promise. We want both results to be easy to reproduce and understand.
+[Run the contract examples](rattle/examples/contract_checks/README.md) to see a program prove it returns 7, a broken implementation get rejected for returning 8, and a debit function preserve the balance when funds are insufficient.
 
 ## Help us test it
 
