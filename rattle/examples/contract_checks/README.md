@@ -26,3 +26,52 @@ The [test script](check.sh) checks contracts and theorems in fresh directories. 
 The negative case prints an expected error containing `⟦result ≡ 7⟧ where result = 8`. If the compiler accepts it, fails for another reason or leaves a theorem, the test fails. No executable is requested for this case.
 
 These results rely on the [Rattle trust model](../../docs/THREAT_MODEL.md), including its front end, checker, bootstrap and Linux machine model.
+
+## Read the verification report
+
+The [reporter](report.py) requires Python 3.10 or later. To rerun the three cases
+and attach the source revision, start from a clean checkout in the `rattle` directory.
+
+```sh
+bazel test --jobs=1 --nocache_test_results --test_output=all \
+  --test_env=RRELAY_SOURCE_COMMIT="$(git rev-parse HEAD)" \
+  //examples/contract_checks:contract_checks_test
+```
+
+The test prints a JSON document and writes `verification.json` in Bazel's
+undeclared test outputs. Look under
+`bazel-testlogs/examples/contract_checks/contract_checks_test/` for the output
+directory or archive. Treat a missing report or a nonzero test exit as a failed
+regression. A killed test might never write a report.
+
+In schema version 1, `regression_passed` means that all three **expectations**
+were met. The expected counts are two `passed` and one `failed`. In particular,
+`eight` must have `verdict: "failed"` and `matched: true` because its theorem
+was rejected at the specified goal. It has no whole-program verdict. For the
+two positive cases, a successful verdict and the expected native exit are
+both required. Inspect `cases[].steps` for the arguments, exit codes, diagnostics
+and artifact hashes. A compiler diagnostic is separate from a runtime trace.
+
+An unexpected acceptance or axiom file leaves a case `unverified`. A process
+error, missing output or unrelated diagnostic yields `tool_error`. On an
+unsupported platform the report marks cases `unsupported`. If setup fails,
+check `setup_status` and `error` before reading counts. Cases that never ran
+remain `unverified`.
+
+The reporter checks the four fixture and tactic hashes before starting a fresh
+logic check. Review the expectations before updating those hashes. Each case
+uses a separate output directory and one compiler thread. All three share
+the newly checked logic. The compiler digest identifies the binary including
+its embedded AnTT checker. The manifest digest identifies the supplied library
+list. The optional `source_commit_declared` is a caller-supplied label, which
+defaults to null. This test does not independently recheck the compiler or
+authenticate the build. Commands and diagnostics can contain local paths.
+Review them before sharing.
+
+To exercise report handling without a compiler, run this from the repository root.
+
+```sh
+python3 -m unittest discover -v -s rattle/examples/contract_checks -p test_report.py
+```
+
+These tests simulate compiler responses. They do not establish proof results.

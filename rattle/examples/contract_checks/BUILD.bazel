@@ -10,6 +10,7 @@ logic_test(
         "Lib.antt",
         "debit.rt",
         "eight.rt",
+        "report.py",
         "seven.rt",
     ],
     program = "check.sh",
